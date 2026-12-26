@@ -73,9 +73,9 @@ pub struct Seldom {
     /// The inline constant as the file writes it, escapes kept, for a field in place that edits it (notation 2.6); none above
     /// `LITERAL_BYTES`.
     pub literal: Option<String>,
-    /// The text of the pill of the wire that reaches it (a field, a conversion), of several the widest: it stands left of the
-    /// input, as an inline constant does (notation 3.2). For the room it takes: each wire draws its own.
-    pub pill: Option<String>,
+    /// The texts of the pills of the wires that reach it (a field, a conversion), in the order of the text: they stand left of
+    /// the input, as an inline constant does (notation 3.2). For the room they take: each wire draws its own.
+    pub pills: Vec<String>,
     /// The name of the element of the caller that the argument of an element parameter names (spec 10.1): a tag a little
     /// before the input, wired to it (notation 3.1). No wire of a value reaches it.
     pub element: Option<String>,
@@ -251,10 +251,26 @@ pub struct Structure {
     pub sources: usize,
 }
 
+impl Graph<'_> {
+    /// The box inside the structure `node` of the range that its input `input` walks: the inputs of a loop follow its clauses, as the
+    /// left of its frame does. None for another input.
+    pub fn range_of(&self, node: &Node<'_>, input: usize) -> Option<&FrameTerminal> {
+        self.bodies.get(*node.bodies.first()?)?.left.get(input).filter(|terminal| terminal.edge == Edge::Range)
+    }
+}
+
 impl Terminal {
     pub fn seldom(&self) -> &Seldom {
-        static NONE: Seldom =
-            Seldom { literal: None, pill: None, element: None, default: None, traced: None, typed: false, untyped_start: false, literal_type: None };
+        static NONE: Seldom = Seldom {
+            literal: None,
+            pills: Vec::new(),
+            element: None,
+            default: None,
+            traced: None,
+            typed: false,
+            untyped_start: false,
+            literal_type: None,
+        };
         self.seldom.as_deref().unwrap_or(&NONE)
     }
 
@@ -418,9 +434,9 @@ pub struct Wire {
     pub family: Family,
     /// The value it carries, as the diagram writes it on the wire: `dmm`, `step.low`.
     pub name: String,
-    /// Where a line reads it, for a wire into a node.
+    /// Where a line reads it, or the target that a line binds it to; none for an order and at the edge of a structure, which no line reads.
     pub read: Option<Id>,
-    /// What stands on it, which its pill shows; none too where what it reaches shows no pill (an `after:`, a `yield`).
+    /// What stands on it, which its pill shows; none too for an `after:`, which shows no pill.
     pub way: Option<Box<Way>>,
     /// Whether what it reaches reads an output of the function that a line binds by a second name (`n = x`), by its name or by a
     /// further one (`j = n`). Such a wire names its group only when every wire of the group is one.
@@ -629,7 +645,8 @@ pub struct Pill {
 
 /// The field that a pill shows (notation 3.3): its path after the value where the wire starts (`low`, `source.limit`), the family of
 /// its type, when it is known, of which the wire is a stub past the pill (notation 2.7, "A field of a struct"), and the input of a
-/// node that takes it, by the node and its input: that of a reader, or of a structure where an outer value enters.
+/// node that takes it, by the node and its input: that of a reader, or of a structure where an outer value enters; none before the right
+/// edge of a frame (`yield s.low`), where no gesture gives a field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PillField {
     pub path: String,
@@ -1161,14 +1178,13 @@ impl<'a> Builder<'a> {
         graph.pills = self.pills(&graph);
         graph.vias = self.vias(&graph, &flow);
         graph.opens = self.opens(&flow);
-        for (&(body, wire), pill) in &graph.pills {
-            if let Some(End::Node { node, terminal }) = graph.bodies.get(body).and_then(|of| of.wires.get(wire)).map(|wire| wire.to)
-                && let Some(input) = graph.nodes.get_mut(node).and_then(|node| node.inputs.get_mut(terminal))
-            {
-                // Two wires can end on one input (`for i in s.n..s.last`): the pill that takes the most room, whatever the order of the map.
-                let room = |text: &str| (crate::pill_reach(text), text.to_owned());
-                if input.seldom().pill.as_deref().is_none_or(|held| room(held) < room(&pill.text)) {
-                    input.seldom_mut().pill = Some(pill.text.clone());
+        // In the order of the wires, which is that of the text: two of them can end on one input (`for i in s.n..s.last`).
+        for (body, frame) in graph.bodies.iter().enumerate() {
+            for (index, wire) in frame.wires.iter().enumerate() {
+                if let (End::Node { node, terminal }, Some(pill)) = (wire.to, graph.pills.get(&(body, index)))
+                    && let Some(input) = graph.nodes.get_mut(node).and_then(|node| node.inputs.get_mut(terminal))
+                {
+                    input.seldom_mut().pills.push(pill.text.clone());
                 }
             }
         }

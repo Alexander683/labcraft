@@ -18,11 +18,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
+use labcraft_graph::BlockSide;
+
 use crate::constant::{self, Constant, ConstantBox};
 use crate::graph::{BodyOf, Edge, End, Family, FrameTerminal, Graph, Kind, Node, StructureKind, Terminal};
 use crate::route::{self, At, Routed, Side};
 use crate::routing::{Anchor, Routing, Standing};
-use crate::size::{self, Sized, Text, pill_width};
+use crate::size::{self, Sized, Text};
 use crate::style;
 /// Sweeps of barycentres, each one way then the other.
 const SWEEPS: usize = 4;
@@ -614,8 +616,8 @@ fn size_structure(
     };
     let mut block = block;
     // The pills of the wires that end on its edge, at a carry, a selector or an outer value read inside (notation 3.3, 4.2).
-    let pills = found.inputs.iter().filter_map(|input| input.seldom().pill.as_deref());
-    block.left = block.left.max(pills.map(crate::pill_reach).max().unwrap_or(0));
+    block.reaches = (0..found.inputs.len()).map(|input| pills_before(graph, found, structure, input)).collect();
+    block.left = block.reaches.iter().flatten().map(|&(reach, _)| reach).fold(block.left, i64::max);
     // A label above the frame, as above a block (notation 3.1); an order wire from it starts right after it.
     if let Some(label) = &found.label {
         let over = block.over;
@@ -932,9 +934,31 @@ pub fn outside_constant(graph: &Graph<'_>, node: &Node<'_>, structure: &crate::g
     if !structure.kind.loops() {
         return header_constant(structure, index, input);
     }
-    // The inputs follow the clauses, as the left of the frame does.
-    let inside = node.bodies.first().and_then(|&body| graph.bodies.get(body)).and_then(|body| body.left.get(index));
-    if inside.is_some_and(|terminal| terminal.edge == Edge::Range) { None } else { OutsideConstant::of(input) }
+    if graph.range_of(node, index).is_some() { None } else { OutsideConstant::of(input) }
+}
+
+/// Where the pill of each wire into the input `index` of the structure `node` stands ([`Sized::reaches`]), in the order of the text
+/// (notation 3.3): the first 8 left of what is at the terminal, the box of a range or that of an array written there included, each
+/// other one past the one before. The two wired bounds of a range enter at two heights, the end a place below its start (5.1). The
+/// next input is further than a pill is high.
+fn pills_before(graph: &Graph<'_>, node: &Node<'_>, structure: &crate::graph::Structure, index: usize) -> Vec<(i64, i64)> {
+    let pills = node.inputs.get(index).map_or(&[][..], |input| input.seldom().pills.as_slice());
+    if pills.is_empty() {
+        return Vec::new();
+    }
+    let range = graph.range_of(node, index);
+    let taken = match range {
+        Some(terminal) => crate::edge_reach(terminal, Some(true)),
+        None => outside_constant(graph, node, structure, index).map_or(style::terminal() / 2, |constant| constant.reach()),
+    };
+    let (at_the_height, below) = pills.split_at(if range.is_some() { 1 } else { pills.len() });
+    let mut placed = Vec::new();
+    let mut starts = Vec::with_capacity(pills.len());
+    for (texts, down) in [(at_the_height, 0), (below, style::compact_pitch())] {
+        let sizes = texts.iter().map(|text| size::pill_size(text));
+        starts.extend(size::beside(&mut placed, down, -taken - style::grid(), sizes, BlockSide::Left));
+    }
+    starts.into_iter().map(|start| (-start, 0)).collect()
 }
 
 /// The heights of the outputs of a `match` or `handle` frame: those of the last arm, given as its corner and its place;
@@ -1330,11 +1354,9 @@ fn layout_body(
     let zone = |terminals: &[FrameTerminal]| label_zone(terminals.iter().map(|terminal| TerminalLabel::of(terminal).width()).max());
     let left_zone = zone(&frame.left);
     let mut right_zone = zone(&frame.right);
-    // The pill of a conversion into a terminal on the right, before its name.
-    for (wire_index, wire) in wires.iter().enumerate() {
-        if let (End::Right(at), Some(pill), Some(terminal)) = (wire.to, graph.pills.get(&(index, wire_index)), wire_right(frame, wire)) {
-            let _ = at;
-            let reach = style::terminal() / 2 + style::grid() + pill_width(&Text::new(&pill.text, crate::size::label_line(), crate::size::medium()));
+    // The pills of the wires into a terminal on the right, before its name.
+    for (wire, reach) in crate::right_pills(graph, index) {
+        if let Some(terminal) = wires.get(wire).and_then(|wire| wire_right(frame, wire)) {
             right_zone = right_zone.max(style::label_start() + TerminalLabel::of(terminal).width() + style::padding() + reach + style::grid());
         }
     }

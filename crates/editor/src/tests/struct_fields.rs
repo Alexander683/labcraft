@@ -76,8 +76,8 @@ fn one_field_that_fits_is_wired_at_once() {
 fn a_click_on_the_pill_of_a_field_opens_the_list_again() {
     let (ctx, mut canvas, drawing) = canvas();
     let input = drawing.ports.iter().find(|port| port.input && port.name == "over.b").unwrap();
-    assert_eq!(input.field, "low");
-    let (x, y, width, height) = input.pill.unwrap();
+    assert_eq!(input.pills[0].path, "low");
+    let (x, y, width, height) = input.pills[0].area;
     let pill = Pos2::new((x + width / 2) as f32, (y + height / 2) as f32) / 100.0;
     let intents = tap(&ctx, &mut canvas, pill, 1.0);
     let offers = step_offers("`string` where `f64[V]` is expected");
@@ -130,8 +130,9 @@ fn click_on_the_pill(signature: &str, body: &str, to: &str, field: &str) -> Resu
     canvas.set_drawing(drawing.clone(), false);
     canvas.set_viewport(1.0, Vec2::ZERO);
     frame_shown(&ctx, &mut canvas, 0.0, Vec::new(), &on_wire());
-    let input = drawing.ports.iter().find(|port| port.input && port.name == to && port.field == field);
-    let Some((x, y, width, height)) = input.and_then(|port| port.pill) else { return Err(format!("no pill of `{field}` on `{to}`")) };
+    let mut pills = drawing.ports.iter().filter(|port| port.input && port.name == to).flat_map(|port| &port.pills);
+    let pill = pills.find(|pill| pill.path == field).ok_or_else(|| format!("no pill of `{field}` on `{to}`"))?;
+    let (x, y, width, height) = pill.area;
     let intents = tap(&ctx, &mut canvas, Pos2::new((x + width / 2) as f32, (y + height / 2) as f32) / 100.0, 1.0);
     match intents.as_slice() {
         [Intent::Say(said)] => Err(said.clone()),
@@ -257,4 +258,175 @@ fn a_click_on_the_pill_of_a_carry_opens_its_fields_beside_a_notch_that_shows_its
         (signature, body("c"), "t.b", "low", Ok("c")),
         (signature, body("c"), "u.b", "low", Ok("n")),
     ]);
+}
+
+/// Notation 2.7: `yield`, `collect`, `last` and `until` take no field by a gesture, so the pill before one of them, by a path or by a second
+/// name, opens no list: a click on the pill selects the wire under it, as beside the pill, and a double-click opens nothing.
+#[test]
+fn a_click_on_the_pill_before_the_right_edge_selects_its_wire() {
+    let gate = "labcraft 1\n\ntype Gate = struct { low: f64[V], on: bool }\n";
+    let arm = |inside: &str, read: &str| {
+        format!("    y = match on {{\n        true => {{\n{inside}            yield {read}\n        }}\n        false => yield 0 V\n    }}\n")
+    };
+    let looped = |last: &str, until: &str| format!("    r = loop {{\n        last {last}\n        until {until}\n    }}\n    y = r\n");
+    let each = "    r = for i in 0..3 {\n        collect s.low\n    }\n    y = r\n".to_owned();
+    let mut wrong = Vec::new();
+    for (ty, body, expected) in [
+        ("f64[V]", arm("", "s.low"), "s -> y"),
+        ("f64[V]", arm("            m = s.low\n", "m"), "m -> y"),
+        ("f64[V]", looped("s.low", "on"), "s -> r"),
+        ("f64[V]", looped("volts", "s.on"), "s -> r.until"),
+        ("[f64[V]]", each, "s -> r"),
+    ] {
+        let main = format!("labcraft 1\n\nfn main(s: Gate, on: bool, volts: f64[V]) -> (y: {ty}) {{\n{body}}}\n");
+        let files = [("main.lcf", main.as_str()), ("Gate.lct", gate)];
+        let (checked, _) = checked_of(&files);
+        assert!(checked.report.diagnostics().is_empty(), "{main}{:?}", checked.report.diagnostics());
+        let drawing = drawing_of(&files, &ViewState { fields: true, ..ViewState::default() });
+        let inside = drawing.groups.iter().filter(|group| group.wire.as_ref().is_some_and(|wire| wire.body > 0));
+        let pills: Vec<Pos2> = inside
+            .flat_map(|group| &group.shapes)
+            .filter_map(|shape| match shape {
+                labcraft_diagram::Shape::Rect { x, y, width, height, paint, .. } if paint.fill_token() == Some("pill.fill") => {
+                    Some(Pos2::new((x + width / 2) as f32, (y + height / 2) as f32) / 100.0)
+                }
+                _ => None,
+            })
+            .collect();
+        let [pill] = pills[..] else {
+            wrong.push(format!("{} pills\n{body}", pills.len()));
+            continue;
+        };
+        if drawing.ports.iter().any(|port| !port.pills.is_empty()) {
+            wrong.push(format!("an input holds the pill\n{body}"));
+        }
+        let (ctx, mut canvas) = canvas_of(&drawing);
+        let selected: Vec<Vec<String>> = tap(&ctx, &mut canvas, pill, 1.0)
+            .iter()
+            .map(|intent| match intent {
+                Intent::Select(selection) => selection.wires.iter().map(|name| name.wire.clone()).collect(),
+                other => vec![format!("{other:?}")],
+            })
+            .collect();
+        if selected != [[expected]] {
+            wrong.push(format!("a click selects {selected:?}, expected {expected}\n{body}"));
+        }
+        let twice = double_click(&ctx, &mut canvas, pill, 3.0);
+        if canvas.field.is_some() || twice.iter().any(|intent| !matches!(intent, Intent::Select(_))) {
+            wrong.push(format!("a double-click gives {twice:?}\n{body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `Ends`, whose fields are the bounds of the ranges and the elements of the arrays below.
+const ENDS: &str = "labcraft 1\n\ntype Ends = struct { n: i32, k: i32 }\n";
+
+/// The text of a pill, then what a click on it gives: the start of the wire of its list, its end and the field chosen, or what the click says;
+/// and whether the hint offers to change the field.
+type ClickedPill = (String, Result<(String, String, String), String>, bool);
+
+/// A click on each pill of the wires of `main`, from the right one to the left one: `s` and `t` are each an `Ends`.
+fn clicks_on_the_pills(body: &str) -> Vec<ClickedPill> {
+    let same = "labcraft 1\n\nfn same(v: [i32]) -> (w: [i32]) {\n    w = v\n}\n";
+    let main = format!("labcraft 1\n\nfn main(s: Ends, t: Ends, x: i32) -> (y: [i32]) {{\n{body}}}\n");
+    let files = [("main.lcf", main.as_str()), ("Ends.lct", ENDS), ("same.lcf", same)];
+    let (checked, _) = checked_of(&files);
+    assert!(checked.report.diagnostics().is_empty(), "{main}{:?}", checked.report.diagnostics());
+    let drawing = drawing_of(&files, &ViewState { fields: true, ..ViewState::default() });
+    let mut pills: Vec<(i64, String, Pos2)> = Vec::new();
+    for group in drawing.groups.iter().filter(|group| group.wire.is_some()) {
+        for pair in group.shapes.windows(2) {
+            if let (labcraft_diagram::Shape::Rect { x, y, width, height, paint, .. }, labcraft_diagram::Shape::Text { runs, .. }) =
+                (&pair[0], &pair[1])
+                && paint.fill_token() == Some("pill.fill")
+            {
+                let centre = Pos2::new((x + width / 2) as f32, (y + height / 2) as f32) / 100.0;
+                pills.push((-(x + width), runs.iter().map(|run| run.text.as_str()).collect(), centre));
+            }
+        }
+    }
+    pills.sort_by_key(|(far, ..)| *far);
+    pills
+        .into_iter()
+        .map(|(_, text, at)| {
+            let (ctx, mut canvas) = canvas_of(&drawing);
+            let shown = Shown { gesture_hints: true, ..on_wire() };
+            frame_shown(&ctx, &mut canvas, 0.5, vec![egui::Event::PointerMoved(at)], &shown);
+            let hinted = canvas.hint().is_some_and(|hint| hint.contains("change the field"));
+            let given = match tap(&ctx, &mut canvas, at, 1.0).as_slice() {
+                [Intent::Say(said)] => Err(said.clone()),
+                [Intent::ListFields { offers, wire, current }] => match &**wire {
+                    Intent::Wire { from, to, .. } if **wire == wiring_of(from, to, true) && offers.iter().all(FieldFit::fits) => {
+                        Ok((from.clone(), to.clone(), current.clone()))
+                    }
+                    other => Err(format!("{other:?}, {offers:?}")),
+                },
+                other => Err(format!("{other:?}")),
+            };
+            (text, given, hinted)
+        })
+        .collect()
+}
+
+/// A body of `main` and its pills, from the right one to the left one, each by the field it shows, then the start and the end of the wire that its
+/// list writes.
+type PillsOf<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)]);
+
+/// Clicks on the pills of each program, and tells all those that do not give what the row says.
+#[track_caller]
+fn check_the_pills(rows: &[PillsOf<'_>]) {
+    let mut wrong = Vec::new();
+    for (body, expected) in rows {
+        let expected: Vec<ClickedPill> =
+            expected.iter().map(|&(field, from, to)| (format!(".{field}"), Ok((from.to_owned(), to.to_owned(), field.to_owned())), true)).collect();
+        // Several times: which pill an input keeps must not come from the order of a map.
+        for _ in 0..4 {
+            let found = clicks_on_the_pills(body);
+            if found != expected {
+                wrong.push(format!("{body}found {found:?}, expected {expected:?}\n"));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} rows:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
+
+/// Notation 2.7 and 3.3, commands.md 9.2: each bound of a range has its own pill, and a click on it opens the list of the fields of its own
+/// value, its own field chosen, for a wire that replaces this bound: `y.i` is the start, `y.i.1` the end, wired beside a constant too.
+#[test]
+fn a_click_on_the_pill_of_a_bound_replaces_that_bound() {
+    let walked = |lines: &str, bounds: &str| format!("{lines}    y = for i in {bounds} {{\n        collect i\n    }}\n");
+    let named = walked("    a = s.n\n    b = s.k\n", "a..b");
+    let two = walked("    a = s.n\n    b = t.k\n", "a..b");
+    check_the_pills(&[
+        (&named, &[("n", "s", "y.i"), ("k", "s", "y.i.1")]),
+        (&two, &[("n", "s", "y.i"), ("k", "t", "y.i.1")]),
+        (&walked("", "s.n..s.k"), &[("n", "s", "y.i"), ("k", "s", "y.i.1")]),
+        (&walked("", "s.n..s.n"), &[("n", "s", "y.i"), ("n", "s", "y.i.1")]),
+        (&walked("", "t.k..s.n"), &[("k", "t", "y.i"), ("n", "s", "y.i.1")]),
+        (&walked("", "0..s.n"), &[("n", "s", "y.i.1")]),
+        (&walked("", "x..s.n"), &[("n", "s", "y.i.1")]),
+        (&walked("", "s.n..9"), &[("n", "s", "y.i")]),
+        (&walked("", "s.n..x"), &[("n", "s", "y.i")]),
+        // The elements of an array on its own line are inputs of its node, each with a name.
+        ("    y = [s.n, t.k]\n", &[("n", "s", "y.0"), ("k", "t", "y.1")]),
+    ]);
+}
+
+/// Notation 2.7: no command names an element of an array written where it is read, in a call or in a clause, so the pill of one opens no list and
+/// its hint offers none: a wire there would replace the whole array. The click says why.
+#[test]
+fn a_click_on_the_pill_of_an_element_written_in_a_call_opens_no_list() {
+    let why = "This field is in an array written in place: change it in the view `Text`";
+    for (body, pills) in [
+        ("    y = same([s.n, s.k])\n", &[".n", ".k"][..]),
+        ("    y = same([s.n, t.k])\n", &[".n", ".k"]),
+        ("    y = for i in [s.n, t.k] {\n        collect i\n    }\n", &[".n", ".k"]),
+        ("    y = same([s.n])\n", &[".n"]),
+        ("    y = same([x, s.k])\n", &[".k"]),
+    ] {
+        let expected: Vec<ClickedPill> = pills.iter().map(|text| ((*text).to_owned(), Err(why.to_owned()), false)).collect();
+        assert_eq!(clicks_on_the_pills(body), expected, "{body}");
+    }
 }

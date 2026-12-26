@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use egui::RichText;
+use kit_shell::behind::{self, Behind};
 use kit_shell::icon::{self, Icon};
 use kit_shell::icon_bar::Badge;
 use kit_shell::inspector::{self, Field, Section};
 use labcraft_diagram::{CallBlock, Drawing, Overlay, StructureKind};
 use labcraft_editor::Dragged;
 use labcraft_editor::insertion::{self, Catalog, EntryKind};
+use labcraft_editor::sources::in_front;
 use labcraft_engine::drawings::TracePart;
 use labcraft_engine::settings::Stores;
 use labcraft_engine::view::{Listed, Opened, Published, Shown};
@@ -81,13 +83,17 @@ impl Asked {
     }
 }
 
-/// The field of a name among the lines of `Project`: as high and as wide as a line, its icon and its text where theirs are.
-fn name_field(ui: &mut egui::Ui, glyph: Icon, name: &mut String, hint: &str, enabled: bool) -> egui::Response {
+/// The field of a name among the lines of `Project`, the last thing drawn in `ui`: as high and as wide as a line, its icon and
+/// its text where theirs are.
+fn name_field(ui: &mut egui::Ui, glyph: Icon, name: &mut String, hint: &str, enabled: bool) -> egui::text_edit::TextEditOutput {
     ui.spacing_mut().item_spacing.x = 0.0;
     icon::leading(ui, glyph, ui.visuals().text_color());
     corners_of_a_line(ui);
     let field = egui::TextEdit::singleline(name).hint_text(hint).margin(egui::Margin::symmetric(4, 2));
-    ui.add_enabled(enabled, field.align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY))
+    if !enabled {
+        ui.disable();
+    }
+    field.align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY).show(ui)
 }
 
 /// The fields drawn next in `ui` have the corners of the lines around them.
@@ -114,6 +120,7 @@ pub struct NewFunction {
     /// `Save` enters it at the next frame that shows it.
     entered: bool,
     focused: bool,
+    behind: Behind,
 }
 
 impl NewFunction {
@@ -173,27 +180,33 @@ impl NewFunction {
             ui.label(format!("type {} =", self.name.trim()));
         });
         let definition = self.definition.get_or_insert_with(String::new);
-        let response = ui
+        let output = ui
             .scope(|ui| {
                 corners_of_a_line(ui);
-                ui.add_enabled(
-                    !self.pending,
-                    egui::TextEdit::multiline(definition)
-                        .hint_text("struct { value: f64, ok: bool }\nenum { Pass, Fail }")
-                        .desired_rows(2)
-                        .desired_width(220.0),
-                )
+                if self.pending {
+                    ui.disable();
+                }
+                egui::TextEdit::multiline(definition)
+                    .hint_text("struct { value: f64, ok: bool }\nenum { Pass, Fail }")
+                    .desired_rows(2)
+                    .desired_width(220.0)
+                    .show(ui)
             })
             .inner;
-        if !self.focused {
+        let response = &output.response.response;
+        // Opened under the command palette, or a list in use, which ended the name, it leaves its search the keyboard.
+        if !self.focused && in_front(ui.ctx(), ui.layer_id()) && !behind::taken(ui) {
             response.request_focus();
             self.focused = true;
         }
+        let left = self.behind.follow(ui, &output);
         let written = definition.trim().to_owned();
         let entered = std::mem::take(&mut self.entered);
         let (escape, create) =
             ui.input(|input| (input.key_pressed(egui::Key::Escape), input.key_pressed(egui::Key::Enter) && input.modifiers.command));
-        if escape && (response.has_focus() || response.lost_focus()) {
+        // Escape takes the keyboard from a field that has it: one that has it here took it in this frame, and the key was for what was
+        // in front.
+        if escape && left {
             self.close();
             return None;
         }
@@ -227,18 +240,21 @@ impl NewFunction {
         let mut asked = None;
         ui.horizontal(|ui| {
             let (glyph, hint) = if self.is_type { (Icon::File, "name of the type") } else { (Icon::Diagram, "name of the function") };
-            let response = name_field(ui, glyph, &mut self.name, hint, !self.pending);
-            if !self.focused {
+            let output = name_field(ui, glyph, &mut self.name, hint, !self.pending);
+            let response = &output.response.response;
+            // A name refused under the command palette, or a list in use, leaves its search the keyboard.
+            if !self.focused && in_front(ui.ctx(), ui.layer_id()) && (self.error.is_none() || !behind::taken(ui)) {
                 response.request_focus();
                 // Its folder may be out of sight, when the `+` of the header or a menu of the bar opened it.
                 response.scroll_to_me(None);
                 self.focused = true;
             }
+            let left = self.behind.follow(ui, &output);
             let entered = std::mem::take(&mut self.entered);
             if entered {
                 response.surrender_focus();
             }
-            if (entered || response.lost_focus()) && !self.pending {
+            if (entered || left) && !self.pending {
                 let name = self.name.trim();
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) || name.is_empty() {
                     self.close();
@@ -274,6 +290,7 @@ pub struct Renaming {
     /// `Save` enters it at the next frame that shows it.
     entered: bool,
     focused: bool,
+    behind: Behind,
     /// The name it opened with.
     old: String,
 }
@@ -325,16 +342,19 @@ impl Renaming {
         let file = self.file.clone()?;
         let mut asked = None;
         ui.horizontal(|ui| {
-            let response = name_field(ui, glyph, &mut self.name, "", !self.pending);
-            if !self.focused {
+            let output = name_field(ui, glyph, &mut self.name, "", !self.pending);
+            let response = &output.response.response;
+            // A name refused under the command palette, or a list in use, leaves its search the keyboard.
+            if !self.focused && in_front(ui.ctx(), ui.layer_id()) && (self.error.is_none() || !behind::taken(ui)) {
                 response.request_focus();
                 self.focused = true;
             }
+            let left = self.behind.follow(ui, &output);
             let entered = std::mem::take(&mut self.entered);
             if entered {
                 response.surrender_focus();
             }
-            if (entered || response.lost_focus()) && !self.pending {
+            if (entered || left) && !self.pending {
                 let name = self.name.trim().to_owned();
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) || name.is_empty() || name == old {
                     self.close();
@@ -844,24 +864,69 @@ fn dragged(ui: &egui::Ui, response: egui::Response, callable: &Callable, catalog
     response.on_hover_text(hover);
 }
 
+/// The node that the `Inspector` of a function showed last: its number, which the ids of its fields are made of, and the names
+/// that it goes by, the one shown first. The user can rename it, and go on in its next field before the session answers.
+#[derive(Debug, Default)]
+pub struct Inspected {
+    number: u64,
+    names: Vec<String>,
+}
+
+impl Inspected {
+    /// The user renamed nodes of the function, each from a name to another.
+    pub fn follow(&mut self, renamed: &[(String, String)]) {
+        let names: Vec<String> = renamed.iter().filter(|(from, _)| self.names.contains(from)).map(|(_, to)| to.clone()).collect();
+        self.names.extend(names);
+    }
+
+    /// The number of the node `name`, shown now: a new one, unless it is the node shown last.
+    fn number_of(&mut self, name: &str) -> u64 {
+        match self.names.iter().position(|known| known == name) {
+            // Another node can take the names that it had before.
+            Some(at) => {
+                self.names.drain(..at);
+            }
+            None => {
+                self.number += 1;
+                self.names = vec![name.to_owned()];
+            }
+        }
+        self.number
+    }
+}
+
 /// `Inspector`: what the selection is (ide.md 4; decision of the owner, 2026-11-14): one node, one wire (its whole value),
 /// one terminal of the frame, several; nothing selected, the function itself, its signature, its documentation and its
 /// frame (decisions of the owner, 2026-11-16). From step 2b, a node's place (`node.place`), its view (`node.set_view`)
 /// and "Remove the fixed position" (`layout.arrange`) change there, each the command of the same gesture (decision of
-/// the owner, 2026-11-17); its name and its constants come with step 4. `editable_panel`: whether the elements of the
-/// panel can be edited, outside a run and a lock (ide.md 3).
-pub fn inspector(ui: &mut egui::Ui, published: &Published, shown: &Shown, callables: &Callables, editable_panel: bool) -> Option<Asked> {
+/// the owner, 2026-11-17); its name and its constants come with step 4. `inspected`: the node last shown of each function.
+/// `editable_panel`: whether the elements of the panel can be edited, outside a run and a lock (ide.md 3).
+pub fn inspector(
+    ui: &mut egui::Ui,
+    published: &Published,
+    shown: &Shown,
+    callables: &Callables,
+    inspected: &mut HashMap<String, Inspected>,
+    editable_panel: bool,
+) -> Option<Asked> {
     // A function of a shipped library shows what it is, and nothing of it is edited (ide.md 4).
     let shipped = shown.function.as_deref().is_some_and(|function| published.is_shipped(function));
     // The fields of each function keep their own typed text: a text typed for one never goes to the next shown.
     let asked = ui.push_id(("function", &shown.function), |ui| {
-        ui.add_enabled_ui(!shipped, |ui| inspector_of(ui, published, shown, callables, editable_panel && !shipped)).inner
+        ui.add_enabled_ui(!shipped, |ui| inspector_of(ui, published, shown, callables, inspected, editable_panel && !shipped)).inner
     });
     asked.inner.filter(|_| !shipped)
 }
 
 /// [`inspector`], of a window whose function can be edited.
-fn inspector_of(ui: &mut egui::Ui, published: &Published, shown: &Shown, callables: &Callables, editable_panel: bool) -> Option<Asked> {
+fn inspector_of(
+    ui: &mut egui::Ui,
+    published: &Published,
+    shown: &Shown,
+    callables: &Callables,
+    inspected: &mut HashMap<String, Inspected>,
+    editable_panel: bool,
+) -> Option<Asked> {
     let Some(function) = &shown.function else {
         inspector::show(ui, "Nothing shown", &[]);
         return None;
@@ -889,7 +954,10 @@ fn inspector_of(ui: &mut egui::Ui, published: &Published, shown: &Shown, callabl
         .collect();
     let overlay = shown.overlay.as_deref();
     let answer = match (selection.nodes.as_slice(), values.len(), selection.terminals.as_slice()) {
-        ([node], 0, []) => of_node(ui, drawing, overlay, (own, node), callables),
+        ([node], 0, []) => {
+            let number = inspected.entry(function.clone()).or_default().number_of(node);
+            of_node(ui, drawing, overlay, (own, node, number), callables)
+        }
         ([], 1, []) => {
             let group = values.first().copied()?;
             // "Arrange this wire" (notation 2.4): every wire of the value that the file routes.
@@ -1149,7 +1217,7 @@ fn of_node(
     ui: &mut egui::Ui,
     drawing: &Drawing,
     overlay: Option<&Overlay>,
-    (own, name): (Option<&Callable>, &str),
+    (own, name, number): (Option<&Callable>, &str, u64),
     callables: &Callables,
 ) -> Option<inspector::Answer> {
     let Some((placed_at, placed)) = drawing.placed.iter().enumerate().find(|(_, placed)| placed.name == name) else {
@@ -1195,7 +1263,9 @@ fn of_node(
     if let Some(doc) = callable.and_then(|callable| callable.doc.as_ref()) {
         sections.push(Section { title: Some("Documentation".to_owned()), fields: Vec::new(), text: Some(doc.clone()) });
     }
-    inspector::show(ui, "Node", &sections)
+    // The fields of each node keep their own typed text, as those of a terminal: a dialog leaves a text in its field while an
+    // agent selects another node. By its number: with its name, they would lose the keyboard to the edit that renames it.
+    ui.push_id(("node", number), |ui| inspector::show(ui, "Node", &sections)).inner
 }
 
 /// The inspector of one wire, its whole value: its type, where it comes from and goes, its route, its value of the last
@@ -1602,6 +1672,16 @@ pub fn trace_status(trace: &TracePart) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two nodes renamed at once: the one shown keeps its number under its new name, and the other is another node still.
+    #[test]
+    fn the_node_inspected_takes_no_name_of_another_node_renamed() {
+        let mut inspected = Inspected::default();
+        let shown = inspected.number_of("a");
+        inspected.follow(&[("a".to_owned(), "volts".to_owned()), ("b".to_owned(), "gain".to_owned())]);
+        assert_eq!(inspected.number_of("volts"), shown);
+        assert_ne!(inspected.number_of("gain"), shown);
+    }
 
     /// ide.md 2: the badge of `Problems` counts both, and is in the warning colour while the project has no error.
     #[test]

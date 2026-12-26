@@ -4,6 +4,8 @@
 
 use egui::RichText;
 
+use crate::behind::Behind;
+
 /// A named value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -139,9 +141,14 @@ pub fn show(ui: &mut egui::Ui, title: &str, sections: &[Section]) -> Option<Answ
 /// The options of a choice shown side by side; more open in a list.
 const CHOICES_SIDE_BY_SIDE: usize = 3;
 
-/// The text being typed into an integer field, kept by egui while the field has the focus.
-#[derive(Clone, Default)]
-struct Typed(String);
+/// The text being typed into a field, kept by egui while the field has the focus, or a dialog shuts it out.
+#[derive(Clone)]
+struct Typed {
+    text: String,
+    behind: Behind,
+    /// The frame it was last drawn in: the text of a field that went away does not come back with the next field of its key.
+    drawn: u64,
+}
 
 /// Where a field of the inspector says that it holds a text changed and not given yet, until the host takes it.
 fn typing_id() -> egui::Id {
@@ -160,28 +167,52 @@ fn typed(ui: &egui::Ui) {
     ui.data_mut(|data| data.insert_temp(typing_id(), true));
 }
 
+/// The text field of `key`, made by `field`, that shows `value`: the text it gives once Enter, Ctrl+Enter in a text of several
+/// `lines`, or leaving the field ends its edit; none for Escape, nor for a text that `changed` says is the value.
+fn text_edit(
+    ui: &mut egui::Ui,
+    (key, value, lines): (egui::Id, &str, bool),
+    changed: impl Fn(&str) -> bool,
+    field: impl for<'t> FnOnce(&'t mut String) -> egui::TextEdit<'t>,
+) -> Option<String> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let kept = ui.data(|data| data.get_temp::<Typed>(key)).filter(|typed| typed.drawn + 1 >= frame);
+    let (mut text, mut behind) = kept.map_or_else(|| (value.to_owned(), Behind::default()), |typed| (typed.text, typed.behind));
+    let output = field(&mut text).show(ui);
+    let left = behind.follow(ui, &output);
+    let response = &output.response.response;
+    behind.take_value(ui, response.id, &mut text, value);
+    let written = lines && response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
+    if (response.has_focus() || behind.is_shut_out()) && !written {
+        if changed(&text) {
+            typed(ui);
+        }
+        ui.data_mut(|data| data.insert_temp(key, Typed { text, behind, drawn: frame }));
+        return None;
+    }
+    ui.data_mut(|data| data.remove::<Typed>(key));
+    if written {
+        response.surrender_focus();
+    }
+    let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    ((left || written) && !escaped && changed(&text)).then_some(text)
+}
+
 /// A field that edits; what the user did to it.
 fn edit(ui: &mut egui::Ui, control: &Control) -> Option<Answer> {
     match control {
         Control::Integer { key, value } => {
             let id = ui.make_persistent_id(("kit-shell-inspector-integer", key));
-            let mut text = ui.data(|data| data.get_temp::<Typed>(id)).map_or_else(|| value.to_string(), |typed| typed.0);
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(72.0).font(egui::TextStyle::Monospace));
-            if response.has_focus() {
-                if text.trim() != value.to_string() {
-                    typed(ui);
-                }
-                ui.data_mut(|data| data.insert_temp(id, Typed(text.clone())));
-                return None;
-            }
-            ui.data_mut(|data| data.remove::<Typed>(id));
-            // Enter, or leaving the field: a new integer is the answer; Escape, or anything else, goes back to the value.
-            let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
-            let typed = text.trim().parse::<i64>().ok().filter(|typed| typed != value && !escaped);
-            match (response.lost_focus(), typed) {
-                (true, Some(typed)) => Some(Answer::Integer { key: key.clone(), value: typed }),
-                _ => None,
-            }
+            let shown = value.to_string();
+            let typed = text_edit(
+                ui,
+                (id, shown.as_str(), false),
+                |text| text.trim() != shown,
+                |text| egui::TextEdit::singleline(text).desired_width(72.0).font(egui::TextStyle::Monospace),
+            )?;
+            // What is no integer goes back to the value.
+            let typed = typed.trim().parse::<i64>().ok().filter(|typed| typed != value)?;
+            Some(Answer::Integer { key: key.clone(), value: typed })
         }
         Control::Choice { key, options, chosen } => {
             let mut answer = None;
@@ -209,33 +240,20 @@ fn edit(ui: &mut egui::Ui, control: &Control) -> Option<Answer> {
         Control::Button { key, text } => ui.button(text).clicked().then(|| Answer::Pressed { key: key.clone() }),
         Control::Text { key, value, lines, hint } => {
             let id = ui.make_persistent_id(("kit-shell-inspector-text", key));
-            let mut text = ui.data(|data| data.get_temp::<Typed>(id)).map_or_else(|| value.clone(), |typed| typed.0);
-            let edit = if *lines {
-                egui::TextEdit::multiline(&mut text).desired_rows(3).desired_width(f32::INFINITY)
-            } else {
-                egui::TextEdit::singleline(&mut text).desired_width(160.0).font(egui::TextStyle::Monospace)
-            };
-            let response = ui.add(edit.hint_text(hint.as_str()));
-            // Ctrl+Enter writes a text of several lines, Enter one of one line.
-            let written = *lines && response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
-            if response.has_focus() && !written {
-                if text.trim_end() != value.trim_end() {
-                    typed(ui);
-                }
-                ui.data_mut(|data| data.insert_temp(id, Typed(text.clone())));
-                return None;
-            }
-            ui.data_mut(|data| data.remove::<Typed>(id));
-            if written {
-                response.surrender_focus();
-            }
-            // Enter, or leaving the field: a new text is the answer; Escape goes back to the value.
-            let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
-            let typed = Some(text.trim_end().to_owned()).filter(|typed| typed != value.trim_end() && !escaped);
-            match (response.lost_focus() || written, typed) {
-                (true, Some(typed)) => Some(Answer::Text { key: key.clone(), value: typed }),
-                _ => None,
-            }
+            let typed = text_edit(
+                ui,
+                (id, value.as_str(), *lines),
+                |text| text.trim_end() != value.trim_end(),
+                |text| {
+                    let field = if *lines {
+                        egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY)
+                    } else {
+                        egui::TextEdit::singleline(text).desired_width(160.0).font(egui::TextStyle::Monospace)
+                    };
+                    field.hint_text(hint.as_str())
+                },
+            )?;
+            Some(Answer::Text { key: key.clone(), value: typed.trim_end().to_owned() })
         }
     }
 }
@@ -245,4 +263,167 @@ const LONG_CODE: usize = 24;
 
 fn long(field: &Field) -> bool {
     field.code && field.value.chars().count() > LONG_CODE
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    use super::*;
+
+    struct State {
+        field: Field,
+        /// Every answer of the inspector, in order.
+        answers: Vec<Answer>,
+        /// What [`take_typing`] said in the last frame.
+        typing: bool,
+    }
+
+    /// An inspector of `field` alone, which has the keyboard.
+    fn entered(field: Field, role: Role) -> Harness<'static, State> {
+        // egui is built without its fonts: the tests give it that of the window.
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::empty();
+        let hack = egui::FontData::from_static(include_bytes!("../../../assets/fonts/Hack-Regular.ttf"));
+        fonts.font_data.insert("Hack".to_owned(), hack.into());
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.insert(family, vec!["Hack".to_owned()]);
+        }
+        ctx.set_fonts(fonts);
+        // The label beside a field is not its name for egui, whose check of the names would stop the test.
+        let builder = Harness::builder().with_size(egui::vec2(400.0, 300.0)).with_context(ctx).with_accessibility_check(false);
+        let mut harness = builder.build_ui_state(
+            |ui, state: &mut State| {
+                let section = Section { title: None, fields: vec![state.field.clone()], text: None };
+                state.answers.extend(show(ui, "Selection", &[section]));
+                state.typing = take_typing(ui.ctx());
+            },
+            State { field, answers: Vec::new(), typing: false },
+        );
+        harness.run_steps(3);
+        harness.get_by_role(role).focus();
+        harness.run_steps(2);
+        assert!(harness.get_by_role(role).is_focused(), "CONTROL: the field has the keyboard");
+        assert!(!harness.state().typing, "CONTROL: nothing is typed");
+        harness
+    }
+
+    /// A click on the empty room under the field, in one frame: the field loses the keyboard in it.
+    fn leave(harness: &mut Harness<'_, State>, role: Role) {
+        let pos = egui::pos2(300.0, 280.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        harness.input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
+        harness.run_steps(1);
+        assert!(!harness.get_by_role(role).is_focused(), "CONTROL: the field has lost the keyboard");
+        harness.run_steps(3);
+    }
+
+    /// A field of each kind that one types in.
+    struct Kind {
+        role: Role,
+        /// The field that shows this value.
+        field: fn(&str) -> Field,
+        before: &'static str,
+        /// Its value once an agent changed it.
+        after: &'static str,
+        /// What is typed after `before`.
+        typed: &'static str,
+        answer: Answer,
+    }
+
+    fn kinds() -> [Kind; 3] {
+        let text = |value: &str| Answer::Text { key: "key".to_owned(), value: value.to_owned() };
+        [
+            Kind {
+                role: Role::TextInput,
+                field: |value| Field::text("Label", "key", value, ""),
+                before: "gain",
+                after: "offset",
+                typed: "s",
+                answer: text("gains"),
+            },
+            Kind {
+                role: Role::MultilineTextInput,
+                field: |value| Field::text_lines("Label", "key", value, ""),
+                before: "Doubles.",
+                after: "Halves.\nRounds.",
+                typed: " Twice.",
+                answer: text("Doubles. Twice."),
+            },
+            Kind {
+                role: Role::TextInput,
+                field: |value| Field::integer("Label", "key", value.parse().unwrap()),
+                before: "14",
+                after: "20",
+                typed: "4",
+                answer: Answer::Integer { key: "key".to_owned(), value: 144 },
+            },
+        ]
+    }
+
+    /// A row that went wrong, by the kind of its field, which `before` tells: what the field shows, and the answers.
+    fn wrong_row(before: &str, when: &str, shown: &Option<String>, answers: &[Answer]) -> String {
+        format!("{before:?}, {when}: the field shows {shown:?}, the answers are {answers:?}")
+    }
+
+    /// Entered and left with nothing typed, a field whose value changed meanwhile shows the new one, says no text typed and
+    /// answers nothing.
+    #[test]
+    fn a_field_left_untouched_follows_its_value_and_answers_nothing() {
+        let mut wrong = Vec::new();
+        for Kind { role, field, before, after, .. } in kinds() {
+            let mut harness = entered(field(before), role);
+            harness.state_mut().field = field(after);
+            harness.run_steps(2);
+            assert!(harness.get_by_role(role).is_focused(), "CONTROL: the field has the keyboard still");
+            let (shown, typing) = (harness.get_by_role(role).value(), harness.state().typing);
+            leave(&mut harness, role);
+            let answers = &harness.state().answers;
+            if shown.as_deref() != Some(after) || typing || !answers.is_empty() {
+                wrong.push(wrong_row(before, &format!("changed while it is open, a text typed: {typing}"), &shown, answers));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The value changes in the very frame in which the field loses the keyboard.
+    #[test]
+    fn a_field_left_untouched_as_its_value_changes_answers_nothing() {
+        let mut wrong = Vec::new();
+        for Kind { role, field, before, after, .. } in kinds() {
+            let mut harness = entered(field(before), role);
+            harness.state_mut().field = field(after);
+            leave(&mut harness, role);
+            let (shown, answers) = (harness.get_by_role(role).value(), &harness.state().answers);
+            if shown.as_deref() != Some(after) || !answers.is_empty() {
+                wrong.push(wrong_row(before, "changed as it is left", &shown, answers));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What is typed stays when the value changes, before the field is left or as it is, and is the one answer.
+    #[test]
+    fn a_text_typed_is_answered_over_a_value_that_changed() {
+        let mut wrong = Vec::new();
+        for Kind { role, field, before, after, typed, answer } in kinds() {
+            for (when, frames) in [("changed while it is open", 2), ("changed as it is left", 0)] {
+                let mut harness = entered(field(before), role);
+                harness.get_by_role(role).type_text(typed);
+                harness.run_steps(2);
+                assert!(harness.state().typing, "CONTROL: a text is typed");
+                harness.state_mut().field = field(after);
+                harness.run_steps(frames);
+                let shown = harness.get_by_role(role).value();
+                leave(&mut harness, role);
+                let answers = &harness.state().answers;
+                if shown != Some(format!("{before}{typed}")) || answers.as_slice() != std::slice::from_ref(&answer) {
+                    wrong.push(wrong_row(before, when, &shown, answers));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

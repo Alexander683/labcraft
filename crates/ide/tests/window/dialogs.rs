@@ -34,7 +34,7 @@ fn ctrl(harness: &mut Harness<'_, State>, key: Key) {
     steps(harness, 4);
 }
 
-fn says(harness: &Harness<'_, State>, text: &str) -> bool {
+pub(super) fn says(harness: &Harness<'_, State>, text: &str) -> bool {
     harness.query_all_by_label_contains(text).next().is_some()
 }
 
@@ -42,7 +42,7 @@ fn settings(harness: &mut Harness<'_, State>) {
     harness.get_by_label("Settings…").click();
 }
 
-fn question(harness: &mut Harness<'_, State>) {
+pub(super) fn question(harness: &mut Harness<'_, State>) {
     let question = Question {
         id: 1,
         client: "Claude Code".to_owned(),
@@ -278,23 +278,23 @@ fn a_paste_asked_before_a_question_goes_on() {
 }
 
 /// The question that [`question`] asks, as the dialog says it.
-const ASKED: &str = "Claude Code asks: Start Run";
+pub(super) const ASKED: &str = "Claude Code asks: Start Run";
 
 /// A press of each of `keys` in turn, with its release, and the frames that follow.
-fn press(harness: &mut Harness<'_, State>, keys: &[Key]) {
+pub(super) fn press(harness: &mut Harness<'_, State>, keys: &[Key]) {
     for &key in keys {
         harness.key_press(key);
         steps(harness, 3);
     }
 }
 
-fn typed(harness: &mut Harness<'_, State>, text: &str) {
+pub(super) fn typed(harness: &mut Harness<'_, State>, text: &str) {
     harness.input_mut().events.push(egui::Event::Text(text.to_owned()));
     steps(harness, 2);
 }
 
 /// Closes the question of [`question`], as the app does once an agent waits no more.
-fn close_question(harness: &mut Harness<'_, State>) {
+pub(super) fn close_question(harness: &mut Harness<'_, State>) {
     harness.state_mut().ide.set_agent_questions(Vec::new());
     steps(harness, 3);
 }
@@ -568,6 +568,33 @@ fn a_list_behind_a_question_takes_no_key() {
     assert!(wrong.is_empty(), "a list took its keys behind the question:\n{wrong}");
 }
 
+/// A click while a question is up, here on the bar at the bottom of the window, which the question covers, closes no list; once the
+/// question is closed, Enter writes the row that was chosen before.
+#[test]
+fn a_click_behind_a_question_closes_no_list() {
+    let mut wrong = Vec::new();
+    for list in lists() {
+        let mut harness = (list.open)();
+        assert!(shows(&harness, list.shows), "CONTROL, {}: the list is open", list.name);
+        let before = text_of(&harness, list.file);
+        question(&mut harness);
+        steps(&mut harness, 4);
+        click_at(&mut harness, egui::pos2(1270.0, 795.0), Modifiers::NONE);
+        assert!(says(&harness, ASKED), "CONTROL, {}: the question is open", list.name);
+        if !shows(&harness, list.shows) || text_of(&harness, list.file) != before {
+            wrong.push(format!("{}: closed by the click", list.name));
+            continue;
+        }
+        close_question(&mut harness);
+        press(&mut harness, &vec![Key::Enter; list.enters]);
+        let text = text_of(&harness, list.file);
+        if body_of(&text) != body_of(&list.written) {
+            wrong.push(format!("{}: expected {:?}, the file holds {text:?}", list.name, list.written));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A list that a command opens while a question is up stands in front of the question, since egui puts a new area on top: Enter
 /// is the list's, and the question stays open.
 #[test]
@@ -665,7 +692,7 @@ fn holds(harness: &Harness<'_, State>, text: &str) -> bool {
 }
 
 /// Whether a button has the keyboard.
-fn on_a_button(harness: &Harness<'_, State>) -> bool {
+pub(super) fn on_a_button(harness: &Harness<'_, State>) -> bool {
     harness.query_all_by_role(egui::accesskit::Role::Button).any(|node| node.is_focused())
 }
 

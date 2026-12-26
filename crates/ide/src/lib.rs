@@ -483,6 +483,8 @@ pub struct Ide {
     recovery: Option<Reply>,
     recovery_asked: bool,
     callables: panels::Callables,
+    /// The node that the `Inspector` showed last, by function.
+    inspected: HashMap<String, panels::Inspected>,
     problems: panels::ProblemsFilter,
     /// The field of "New function" in `Project`, and the answer it waits for (ide.md 4).
     new_function: panels::NewFunction,
@@ -737,6 +739,7 @@ impl Ide {
             recovery: None,
             recovery_asked: false,
             callables: panels::Callables::default(),
+            inspected: HashMap::new(),
             problems: panels::ProblemsFilter::default(),
             new_function: panels::NewFunction::default(),
             project_tree: project::Tree::default(),
@@ -1017,12 +1020,7 @@ impl Ide {
             let detached = view.detached.iter().filter_map(WindowShown::tab);
             view.opened.iter().cloned().chain(detached).any(|tab| file_of_opened(view, &tab) == Some(file))
         };
-        let typing = self.drawn.values().any(|drawn| drawn.canvas.typing())
-            || self.texts.iter().any(|(file, editing)| editing.dirty() && open(file))
-            || self.blocks.values().any(block::BlockPane::typing)
-            || self.renaming.typing()
-            || self.new_function.typing();
-        if typing {
+        if self.holds_unwritten() || self.texts.iter().any(|(file, editing)| editing.dirty() && open(file)) {
             stops.push("a text typed and not written".to_owned());
         }
         if !self.agent_view.connected.is_empty() {
@@ -1735,6 +1733,7 @@ impl Ide {
             let detached = view.detached.iter().filter_map(WindowShown::tab);
             view.opened.iter().cloned().chain(detached).any(|tab| file_of_opened(view, &tab) == Some(file))
         };
+        self.blocks.values_mut().for_each(block::BlockPane::drop_unseen);
         // Taken in every frame, so that what a field said in one frame never counts in the next.
         let inspector = kit_shell::inspector::take_typing(ctx);
         self.inspector_typing = inspector;
@@ -1809,6 +1808,7 @@ impl Ide {
         self.recovery = None;
         self.recovery_asked = false;
         self.callables = panels::Callables::default();
+        self.inspected.clear();
         self.asking_show = None;
         self.brought = None;
         self.focus = None;
@@ -1936,6 +1936,11 @@ impl Ide {
                 Ok(_) => self.renaming.close(),
                 Err(error) => self.renaming.refused(&error.message),
             }
+        }
+        // The function or the type is gone, renamed by an agent for instance: the field of its name goes with its line.
+        let listed = |file: &str| view.functions.iter().any(|listed| listed.file == file) || view.types.iter().any(|listed| listed.file == file);
+        if !self.renaming.pending && self.renaming.file.as_deref().is_some_and(|file| !listed(file)) {
+            self.renaming.close();
         }
         self.take_deleted(view);
         if let Some(file) = &self.open_created {
@@ -2128,6 +2133,9 @@ impl Ide {
         // A node named by its line that a command gave a label stays selected by its label (decision of the owner,
         // 2026-11-17), and one whose value the `Inspector` renamed by its new name.
         for (function, renamed) in relabelled {
+            if let Some(inspected) = self.inspected.get_mut(&function) {
+                inspected.follow(&renamed);
+            }
             let Some(window) = view.window_of(&function) else { continue };
             let selection = &window.selection;
             if renamed.is_empty()
@@ -6003,7 +6011,7 @@ impl Content<'_> {
             }
             Pane::Inspector => {
                 let editable = view.main.function.as_deref().is_some_and(|function| self.ide.panel_editable(view, function));
-                panels::inspector(ui, view, &view.main, &self.ide.callables, editable)
+                panels::inspector(ui, view, &view.main, &self.ide.callables, &mut self.ide.inspected, editable)
             }
             Pane::Problems => {
                 let unparsed: Vec<panels::Unparsed<'_>> = self
@@ -6304,7 +6312,7 @@ impl Content<'_> {
             egui::Panel::right(("ide-detached-inspector", function)).resizable(true).default_size(260.0).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     let editable = self.ide.panel_editable(view, function);
-                    self.asked.extend(panels::inspector(ui, view, shown, &self.ide.callables, editable));
+                    self.asked.extend(panels::inspector(ui, view, shown, &self.ide.callables, &mut self.ide.inspected, editable));
                 });
             });
         }

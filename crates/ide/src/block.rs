@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use egui::{Color32, RichText};
+use kit_shell::behind::{self, Behind};
+use kit_shell::lines;
 use labcraft_diagram::{BlockFields, Drawing, MAX_PLACES, OutlineChoice, OwnBlock, style};
+use labcraft_editor::sources::{clicked_elsewhere, in_front};
 use labcraft_editor::{BlockIntent, BlockView, Theme, swatch};
 use labcraft_types::{Diagnostic, Severity};
 use serde_json::{Value, json};
@@ -76,7 +79,16 @@ struct Picking {
 impl BlockPane {
     /// A size or a colour is being typed, dragged or picked, and not written yet (the gesture lock, architecture 12.5).
     pub fn typing(&self) -> bool {
-        self.top.is_some() || self.left.is_some() || self.picking.as_ref().is_some_and(|picking| picking.changed)
+        self.top.value.is_some() || self.left.value.is_some() || self.picking.as_ref().is_some_and(|picking| picking.changed)
+    }
+
+    /// After each pass of the window: a view that something else replaced drops the size and the colour that it held, which no
+    /// field shows any more (ide.md 2). One pass without it is not enough: the dock can lay out and draw no pane.
+    pub fn drop_unseen(&mut self) {
+        if self.unseen > 1 {
+            (self.top, self.left, self.picking) = (Sizing::default(), Sizing::default(), None);
+        }
+        self.unseen = self.unseen.saturating_add(1);
     }
 }
 
@@ -85,9 +97,21 @@ impl BlockPane {
 pub struct BlockPane {
     view: BlockView,
     picking: Option<Picking>,
-    /// A size being typed or dragged in its field, sent when the field lets go.
-    top: Option<u32>,
-    left: Option<u32>,
+    top: Sizing,
+    left: Sizing,
+    /// The passes of the window since the one that drew the view last.
+    unseen: u8,
+}
+
+/// A size in its field.
+#[derive(Default)]
+struct Sizing {
+    /// Being typed or dragged: sent when the field lets go.
+    value: Option<u32>,
+    /// A dialog took the keyboard from the field, which has it again once the dialog is closed (ide.md 2).
+    shut_out: bool,
+    /// As the block was last drawn.
+    shown: Option<u32>,
 }
 
 /// What the view asks for: a command of the block, without its `file`, which the host adds; or what to say.
@@ -114,6 +138,7 @@ impl BlockPane {
     pub fn show(&mut self, ui: &mut egui::Ui, drawing: &Arc<Drawing>, theme: Theme, diagnostics: &[&Diagnostic]) -> Vec<Asked> {
         let mut asked = Vec::new();
         let Some(own) = drawing.block.as_deref() else { return asked };
+        self.unseen = 0;
         if ui.available_width() >= SIDE_BY_SIDE {
             ui.horizontal_top(|ui| {
                 let height = ui.available_height();
@@ -333,15 +358,14 @@ impl BlockPane {
                 });
             });
         let swatch_again = open && response.clicked();
-        let clicked_elsewhere = ui.ctx().input(|input| {
-            input.pointer.any_click()
-                && input.pointer.interact_pos().is_some_and(|at| !area.response.rect.contains(at) && !response.rect.contains(at))
-        });
-        let escape = ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
+        let on_the_swatch = ui.ctx().input(|input| input.pointer.interact_pos().is_some_and(|at| response.rect.contains(at)));
+        let elsewhere = clicked_elsewhere(ui.ctx(), &area.response) && !on_the_swatch;
+        // Behind a dialog, Escape is the dialog's.
+        let escape = in_front(ui.ctx(), area.response.layer_id) && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
         if remove {
             asked.push(Asked::Command(role.command(), json!({ role.word(): Value::Null })));
             self.picking = None;
-        } else if close || swatch_again || clicked_elsewhere || escape {
+        } else if close || swatch_again || elsewhere || escape {
             if picking.changed && !escape {
                 asked.push(Asked::Command(role.command(), json!({ role.word(): hex(picking.colour) })));
             }
@@ -385,17 +409,40 @@ pub(crate) fn capital(word: &str) -> String {
 }
 
 /// A size: its value as drawn, written or not, sent when its field lets go; "Auto" removes it.
-fn size_row(ui: &mut egui::Ui, (label, editing): (&str, &mut Option<u32>), shown: u32, written: Option<u32>, least: u32) -> Option<Option<u32>> {
+fn size_row(ui: &mut egui::Ui, (label, editing): (&str, &mut Sizing), shown: u32, written: Option<u32>, least: u32) -> Option<Option<u32>> {
     ui.label(label);
     let mut sent = None;
     ui.horizontal(|ui| {
-        let mut value = editing.unwrap_or(shown);
-        let response = ui.add(egui::DragValue::new(&mut value).range(least..=MAX_PLACES).suffix(" places"));
-        if response.changed() {
-            *editing = Some(value);
+        let mut value = editing.value.unwrap_or(shown);
+        // The id that egui gives the field.
+        let id = ui.next_auto_id();
+        // A number left as it was takes a new one by itself, but keeps the selection of the old one, which may be shorter.
+        if editing.shown.replace(shown).is_some_and(|before| before != shown) && editing.value.is_none() {
+            Behind::default().select_all(ui, id, &shown.to_string());
         }
-        let let_go = response.drag_stopped() || response.lost_focus() || (response.changed() && !response.dragged() && !response.has_focus());
-        if let_go && let Some(value) = editing.take().filter(|value| *value != shown || written.is_none()) {
+        let field = egui::DragValue::new(&mut value).range(least..=MAX_PLACES).suffix(" places");
+        let mut let_go = false;
+        if editing.shut_out {
+            // Drawn without the keyboard, the field would drop its text and its selection: another one shows its number
+            // meanwhile.
+            ui.push_id("behind a dialog", |ui| ui.add(field));
+            if in_front(ui.ctx(), ui.layer_id()) {
+                editing.shut_out = false;
+                let_go = behind::taken(ui);
+                if !let_go {
+                    lines::focus(ui, id);
+                }
+            }
+        } else {
+            let response = ui.add(field);
+            if response.changed() {
+                editing.value = Some(value);
+            }
+            editing.shut_out = behind::shut_out(ui, response.id);
+            let ended = response.drag_stopped() || response.lost_focus() || (response.changed() && !response.dragged() && !response.has_focus());
+            let_go = ended && !editing.shut_out;
+        }
+        if let_go && let Some(value) = editing.value.take().filter(|value| *value != shown || written.is_none()) {
             sent = Some(Some(value));
         }
         match written {

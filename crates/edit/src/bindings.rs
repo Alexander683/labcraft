@@ -18,8 +18,8 @@ use crate::fragment::read_names;
 use crate::model::{Edit, Inputs};
 use crate::places::{Slot, args, operand, slots};
 use crate::scope::{self, BodyPath, Bound, Loc, Step, Value};
-use crate::wire::{edit_node_text, input_at, input_name, names_in};
-use crate::{Input, Judge, Kind};
+use crate::wire::{Filled, edit_node_text, filled_by, input_name, names_in};
+use crate::{Callable, Input, Judge, Kind};
 
 /// The work allowed to [`Namesakes`] for one reading of the entries, by place of the file and at least `MIN_WORK`: nodes inside one another, or
 /// many names of one wire, would ask for the square of a file built for it. Two walks of nodes that are not nested take at most half.
@@ -194,6 +194,28 @@ fn names_read(edit: &Edit, statement: &Statement, loc: &Loc) -> Vec<Read> {
     found
 }
 
+/// Where the wire that `slot` of the statement at `loc` reads ends, when it ends at a structure from inside (spec 11): the structure, which
+/// of its bodies holds the wire, and the carry of a `next`, by which an entry can name that end. None for a wire that ends at a node of its
+/// own body.
+pub(crate) fn end_inside(function: &Function, statement: &Statement, loc: &Loc, slot: Slot) -> Option<(Id, usize, Option<Name>)> {
+    let next = match &statement.kind {
+        StatementKind::Binding { targets, .. } if slot == Slot::Value => targets.iter().find_map(|target| match target {
+            Target::Next(_, carry) => Some(*carry),
+            Target::Name(..) | Target::Skip(_) => None,
+        }),
+        _ => None,
+    };
+    if let Slot::Yield { arm, .. } = slot {
+        return Some((statement.id, arm, None));
+    }
+    if next.is_none() && !matches!(slot, Slot::Collect | Slot::Until) {
+        return None;
+    }
+    let (last, around) = loc.body.split_last()?;
+    let holder = scope::body(function, around)?.statements.get(last.stmt)?;
+    Some((holder.id, last.sub, next))
+}
+
 /// How many places of the file [`names_read`] and [`labels_read`] pass in a statement: its targets, the values that it reads, the elements of
 /// an array each, and what its `after:` names. The source of an arm is left to [`OutputWires::pays_for`], which counts each body.
 fn places_in(statement: &Statement) -> usize {
@@ -265,14 +287,38 @@ pub(crate) struct OutputWires<'e> {
 struct Callee {
     kind: Kind,
     inputs: Inputs,
+    /// Each of `inputs`, in their order.
+    parameters: Vec<Parameter>,
+}
+
+impl Callee {
+    fn of(edit: &Edit, callable: Callable) -> Callee {
+        let inputs = Inputs::of(callable.inputs);
+        let parameter = |(at, input): (usize, &Input)| match edit.names.find(&input.name) {
+            Some(name) => Parameter::Named(name),
+            // In a signature under repair, two parameters of one name are one input.
+            None => Parameter::Unwritten(inputs.places.get(&input.name).copied().unwrap_or(at)),
+        };
+        let parameters = inputs.list.iter().enumerate().map(parameter).collect();
+        Callee { kind: callable.kind, inputs, parameters }
+    }
+}
+
+/// A parameter of a callee, the same whether an argument fills it by its name or by its position. It does not hold its text, which many
+/// arguments would hold again.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Parameter {
+    Named(Name),
+    /// A parameter whose name the file does not hold, so that no argument and no entry can name it, by its rank in the signature.
+    Unwritten(usize),
 }
 
 /// An argument of a call.
 struct Argument {
     /// Whether it reads no value, whatever value has its name (R-1, R-5).
     no_value: bool,
-    /// The input that it fills, as an entry writes it: `b`, `0`, `parts.2`. None for an `after:`, and when only an unknown callee tells.
-    input: Option<String>,
+    /// The input that it fills. None for an `after:`, for an argument past the last parameter, and for one by position to an unknown callee.
+    input: Option<Filled<Parameter>>,
 }
 
 struct Found {
@@ -460,6 +506,12 @@ impl<'e> OutputWires<'e> {
         readers
     }
 
+    /// The wire of the value that `name` reads in the body `frame` ([`Bindings::wires`]).
+    pub fn wire_read(&self, name: Name, frame: &[Step]) -> Option<usize> {
+        let found = self.found();
+        found.wires.get(&found.bindings.read(name, frame)?).copied()
+    }
+
     fn found(&self) -> &Found {
         self.found.get_or_init(|| Found::of(self.edit, self.function, &self.outputs))
     }
@@ -488,7 +540,7 @@ impl<'e> OutputWires<'e> {
         let (StatementKind::Call(call) | StatementKind::Binding { value: Rhs::Call(call), .. }) = &statement.kind else { return Rc::from([]) };
         let ask = |text: &String| {
             let callable = self.judge.resolved(&self.edit.path, text)?;
-            Some(Rc::new(Callee { kind: callable.kind, inputs: Inputs::of(callable.inputs) }))
+            Some(Rc::new(Callee::of(self.edit, callable)))
         };
         let callee = self.callees.borrow_mut().entry(edit_node_text(self.edit, call)).or_insert_with_key(ask).clone();
         let non_values = callee.as_ref().map(|callee| args_among(self.edit, call, &callee.inputs, Input::takes_no_value)).unwrap_or_default();
@@ -496,10 +548,11 @@ impl<'e> OutputWires<'e> {
         let mut position = 0;
         let argument = |(index, arg): (usize, &Arg)| {
             let input = match arg {
-                Arg::Value { name: Some(name), .. } => Some(self.edit.text(*name).to_owned()),
+                Arg::Value { name: Some(name), .. } => Some(Filled::Parameter(Parameter::Named(*name))),
                 Arg::Value { name: None, .. } => {
                     position += 1;
-                    callee.as_ref().and_then(|callee| input_at(callee.kind, &callee.inputs.list, variadic_at, position - 1))
+                    let rank = position - 1;
+                    callee.as_ref().and_then(|callee| filled_by(callee.kind, variadic_at, rank).with(|at| callee.parameters.get(at).copied()))
                 }
                 Arg::After { .. } => None,
             };
@@ -603,6 +656,8 @@ struct Reached {
     ends: Vec<(usize, usize)>,
     /// The inputs without a name that they reach.
     unnamed: OnceCell<Matches>,
+    /// The inputs that they reach in all.
+    all: OnceCell<Matches>,
     inputs: OnceCell<NamedInputs>,
 }
 
@@ -610,22 +665,38 @@ struct Reached {
 #[derive(Default)]
 struct NamedInputs {
     /// By what an entry writes after the node.
-    by_text: HashMap<String, Matches>,
+    by_terminal: HashMap<Terminal, Matches>,
     /// By the wire that crosses the edge of a structure there: each of its names names that input.
     crossed: HashMap<usize, Matches>,
 }
 
-/// How many wires match an entry, and the node where the last one ends.
+/// The wires that an entry matches ([`Namesakes::designated`]).
+pub(crate) struct Designated {
+    /// The entry designates a wire when it matches one, and none when it matches none or several (`LC5004`, `LC5006`).
+    pub count: usize,
+    /// The wire that the entry designates, as [`OutputWires::wire_read`] gives it; none when `count` is not 1.
+    pub wire: Option<usize>,
+    /// The input that the entry has to name beside its wire: two entries that have the same `wire` and the same `input` designate one wire
+    /// (`LC5007`).
+    pub input: Option<Terminal>,
+    /// How many inputs without a name the wires of its start reach, whatever input it names.
+    pub unnamed: usize,
+    /// Whether these wires reach the node at all. An argument of an unknown callee has no input that an entry can name.
+    pub reaches: bool,
+}
+
+/// How many wires match an entry, and the last one, with the node where it ends.
 #[derive(Clone, Copy, Default)]
 struct Matches {
     count: usize,
     node: usize,
+    wire: usize,
 }
 
 impl Matches {
-    fn add(&mut self, count: usize, node: usize) {
+    fn add(&mut self, count: usize, node: usize, wire: usize) {
         if count > 0 {
-            *self = Matches { count: self.count + count, node };
+            *self = Matches { count: self.count + count, node, wire };
         }
     }
 
@@ -642,24 +713,55 @@ impl<'n> Namesakes<'_, '_, 'n> {
         if from.terminal.is_some() || self.outputs.work.get() == 0 {
             return None;
         }
-        let start = (from.node.name, from.node.is_label);
-        let reached = match self.reached.get(&start) {
-            Some(known) => Rc::clone(known),
-            None => {
-                let found = Rc::new(self.starting_at(&from.node)?);
-                self.reached.insert(start, Rc::clone(&found));
-                found
-            }
-        };
+        let reached = self.reached(&from.node)?;
         let at = match (reached.alone, to.terminal) {
             (Some(at), _) => at,
-            (None, Some(terminal)) => self.at_input(&reached, terminal)?,
+            (None, Some(terminal)) => self.at_input(&reached, terminal)?.only()?,
             // The wire goes to the output of that name too, by an input without a name. Beside the output, a node counts as one with the nodes
             // inside it, which the wire reaches across the edge of the outer node.
             (None, None) if self.outputs.takes_by_name(from, to).is_none() => self.around(&reached.ends)?,
             (None, None) => reached.unnamed.get_or_init(|| self.unnamed_inputs(&reached.ends)).only()?,
         };
         self.nodes.get(at).filter(|node| !self.outputs.takes(from, to, Some(*node)))
+    }
+
+    /// The wires that the entry `from -> to` matches. Unlike [`Namesakes::end`], this says whether the entry names one wire of the node
+    /// where alone its value goes. None past the budget.
+    pub fn designated(&mut self, from: &TerminalRef, to: &TerminalRef) -> Option<Designated> {
+        if self.outputs.work.get() == 0 {
+            return None;
+        }
+        let reached = self.reached(&from.node)?;
+        // [`Namesakes::end`] stops at the one node that the wires reach, without a walk of what it reads. Each walk made here is paid first.
+        let not_made = [reached.unnamed.get().is_none(), reached.all.get().is_none(), to.terminal.is_some() && reached.inputs.get().is_none()];
+        let walks = not_made.into_iter().filter(|not_made| *not_made).count();
+        if walks > 0 && !self.outputs.spend(self.reads_at(&reached.ends).saturating_mul(walks)) {
+            return None;
+        }
+        let unnamed = *reached.unnamed.get_or_init(|| self.unnamed_inputs(&reached.ends));
+        let all = *reached.all.get_or_init(|| self.all_inputs(&reached.ends));
+        let matched = match to.terminal {
+            _ if from.terminal.is_some() => Matches::default(),
+            None if unnamed.count == 1 => unnamed,
+            None => all,
+            Some(terminal) => self.at_input(&reached, terminal)?,
+        };
+        // The name of the only input adds nothing.
+        let input = to.terminal.filter(|terminal| all.count > 1 || terminal.name().is_none());
+        // Of several wires, the last one depends on the order of a set, and `Matches` names a wire even when none matches.
+        let wire = (matched.count == 1).then_some(matched.wire);
+        Some(Designated { count: matched.count, wire, input, unnamed: unnamed.count, reaches: !reached.ends.is_empty() })
+    }
+
+    /// [`Namesakes::starting_at`], found once for each name.
+    fn reached(&mut self, from: &NodeRef) -> Option<Rc<Reached>> {
+        let start = (from.name, from.is_label);
+        if let Some(known) = self.reached.get(&start) {
+            return Some(Rc::clone(known));
+        }
+        let found = Rc::new(self.starting_at(from)?);
+        self.reached.insert(start, Rc::clone(&found));
+        Some(found)
     }
 
     /// Where the wires that `from` names go; none past the budget.
@@ -679,14 +781,18 @@ impl<'n> Namesakes<'_, '_, 'n> {
         // The judge is asked about the units only when they can matter.
         if several(&ends) {
             // For `unnamed_inputs` and `named_inputs` too, which read them once more each.
-            let reads: usize = ends.iter().map(|(wire, at)| self.reads_of(*wire, *at).len()).sum();
-            if !self.outputs.spend(reads) {
+            if !self.outputs.spend(self.reads_at(&ends)) {
                 return None;
             }
             ends.retain(|(wire, at)| self.values(*wire, *at).next().is_some());
         }
         let alone = ends.first().filter(|_| !several(&ends)).map(|(_, at)| *at);
-        Some(Reached { alone, ends, unnamed: OnceCell::new(), inputs: OnceCell::new() })
+        Some(Reached { alone, ends, unnamed: OnceCell::new(), all: OnceCell::new(), inputs: OnceCell::new() })
+    }
+
+    /// How many reads a walk of `ends` passes.
+    fn reads_at(&self, ends: &[(usize, usize)]) -> usize {
+        ends.iter().map(|(wire, at)| self.reads_of(*wire, *at).len()).sum()
     }
 
     /// How the node `at` reads `wire`.
@@ -713,7 +819,23 @@ impl<'n> Namesakes<'_, '_, 'n> {
         let mut found = Matches::default();
         for &(wire, at) in ends {
             let inputs: HashSet<NodeInput> = self.values(wire, at).filter_map(|read| self.without_a_name(at, read.input)).collect();
-            found.add(inputs.len(), at);
+            found.add(inputs.len(), at, wire);
+        }
+        found
+    }
+
+    /// Every input that these wires reach, as `check` counts them for an entry that names none: the values of one variadic parameter, like
+    /// the places without a name, count as one (spec 11).
+    fn all_inputs(&self, ends: &[(usize, usize)]) -> Matches {
+        let mut found = Matches::default();
+        for &(wire, at) in ends {
+            let input = |read: &WireRead<'_>| match (self.without_a_name(at, read.input), self.filled(at, read.input)) {
+                (Some(unnamed), _) => (Some(unnamed), None),
+                (None, Some(Filled::Parameter(param) | Filled::Value(param, _))) => (None, Some(param)),
+                (None, _) => (Some(read.input), None),
+            };
+            let inputs: HashSet<(Option<NodeInput>, Option<Parameter>)> = self.values(wire, at).map(input).collect();
+            found.add(inputs.len(), at, wire);
         }
         found
     }
@@ -722,18 +844,15 @@ impl<'n> Namesakes<'_, '_, 'n> {
     fn without_a_name(&self, at: usize, input: NodeInput) -> Option<NodeInput> {
         match input {
             NodeInput::Nameless | NodeInput::Unnamed(_) | NodeInput::Slot(Slot::Value | Slot::Element(_)) => Some(input.unplaced()),
-            NodeInput::Slot(Slot::Arg(_)) => {
-                let numbered = self.written(at, input).is_some_and(|text| Terminal::place_of(&text).is_some());
-                numbered.then_some(NodeInput::Slot(Slot::Arg(0)))
-            }
+            NodeInput::Slot(Slot::Arg(_)) => matches!(self.filled(at, input), Some(Filled::Place(_))).then_some(NodeInput::Slot(Slot::Arg(0))),
             NodeInput::Slot(_) | NodeInput::After | NodeInput::Source(_) | NodeInput::Next(_) | NodeInput::Edge => None,
         }
     }
 
-    fn at_input(&self, reached: &Reached, terminal: Terminal) -> Option<usize> {
+    /// None past the budget.
+    fn at_input(&self, reached: &Reached, terminal: Terminal) -> Option<Matches> {
         let inputs = reached.inputs.get_or_init(|| self.named_inputs(&reached.ends));
-        let names = &self.outputs.edit.names;
-        let mut found = inputs.by_text.get(&terminal.text(names)).copied().unwrap_or_default();
+        let mut found = inputs.by_terminal.get(&terminal).copied().unwrap_or_default();
         if let Some(wires) = terminal.name().and_then(|name| self.outputs.found().named.get(&name)) {
             // Through the shorter list, as in `OutputWires::ends_at`, and once for each entry.
             if !self.outputs.spend(wires.len().min(inputs.crossed.len())) {
@@ -744,42 +863,64 @@ impl<'n> Namesakes<'_, '_, 'n> {
             } else {
                 inputs.crossed.iter().filter(|(wire, _)| wires.contains(wire)).map(|(_, matches)| *matches).collect()
             };
-            crossed.into_iter().for_each(|matches| found.add(matches.count, matches.node));
+            crossed.into_iter().for_each(|matches| found.add(matches.count, matches.node, matches.wire));
         }
-        found.only()
+        Some(found)
     }
 
     fn named_inputs(&self, ends: &[(usize, usize)]) -> NamedInputs {
         let mut found = NamedInputs::default();
         for &(wire, at) in ends {
-            let mut texts: HashSet<String> = HashSet::new();
+            let mut terminals: HashSet<Terminal> = HashSet::new();
             let mut crosses = false;
             for read in self.values(wire, at) {
                 crosses |= read.input == NodeInput::Edge;
-                let Some(text) = self.written(at, read.input) else { continue };
+                let Some(terminal) = self.written(at, read.input) else { continue };
                 // The parameter alone names a value of a variadic one too.
-                texts.extend(text.rsplit_once('.').map(|(param, _)| param.to_owned()));
-                texts.insert(text);
+                terminals.extend(terminal.param().map(Terminal::Name));
+                terminals.insert(terminal);
             }
-            for text in texts {
-                found.by_text.entry(text).or_default().add(1, at);
+            for terminal in terminals {
+                found.by_terminal.entry(terminal).or_default().add(1, at, wire);
             }
             if crosses {
-                found.crossed.entry(wire).or_default().add(1, at);
+                found.crossed.entry(wire).or_default().add(1, at, wire);
             }
         }
         found
     }
 
-    /// The input `input` of the node `at`, as an entry writes it after the node.
-    fn written(&self, at: usize, input: NodeInput) -> Option<String> {
+    /// What the input `input` of the node `at` is among those of its callee. None for an input that is no argument, for an `after:`, for an
+    /// argument past the last parameter, and for one by position to an unknown callee.
+    fn filled(&self, at: usize, input: NodeInput) -> Option<Filled<Parameter>> {
         let line = self.lines.get(at).copied().flatten()?;
         match input {
-            NodeInput::Slot(Slot::Arg(index)) => self.outputs.arguments(line).get(index)?.input.clone(),
-            NodeInput::Slot(slot) => input_name(self.outputs.edit, self.outputs.judge, line, slot),
-            NodeInput::After => Some("after".to_owned()),
-            NodeInput::Source(name) | NodeInput::Next(name) => Some(self.outputs.edit.text(name).to_owned()),
-            NodeInput::Unnamed(None) => Some("0".to_owned()),
+            NodeInput::Slot(Slot::Arg(index)) => self.outputs.arguments(line).get(index)?.input,
+            _ => None,
+        }
+    }
+
+    /// The input `input` of the node `at`, as an entry writes it after the node. None also for an input whose name the file does not hold: no
+    /// entry names it.
+    fn written(&self, at: usize, input: NodeInput) -> Option<Terminal> {
+        let names = &self.outputs.edit.names;
+        // As `Terminal::place_of` holds a place past a `u32`.
+        let numbered = |place: usize| u32::try_from(place).unwrap_or(u32::MAX);
+        match input {
+            NodeInput::Slot(Slot::Arg(_)) => match self.filled(at, input)? {
+                Filled::Place(place) => Some(Terminal::Place(numbered(place))),
+                Filled::Parameter(Parameter::Named(name)) => Some(Terminal::Name(name)),
+                Filled::Value(Parameter::Named(param), place) => Some(Terminal::Value { param, place: numbered(place) }),
+                Filled::Parameter(Parameter::Unwritten(_)) | Filled::Value(Parameter::Unwritten(_), _) => None,
+            },
+            NodeInput::Slot(slot) => {
+                let line = self.lines.get(at).copied().flatten()?;
+                let text = input_name(self.outputs.edit, self.outputs.judge, line, slot)?;
+                Terminal::place_of(&text).map(Terminal::Place).or_else(|| names.find(&text).map(Terminal::Name))
+            }
+            NodeInput::After => names.find("after").map(Terminal::Name),
+            NodeInput::Source(name) | NodeInput::Next(name) => Some(Terminal::Name(name)),
+            NodeInput::Unnamed(None) => Some(Terminal::Place(0)),
             NodeInput::Nameless | NodeInput::Unnamed(Some(_)) | NodeInput::Edge => None,
         }
     }

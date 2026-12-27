@@ -601,8 +601,8 @@ What the editing commands of a type refuse in common, and how those of a member 
 
 | Command | Parameters | What it does |
 |---|---|---|
-| `fragment.copy` | `file`, `nodes` | Returns `{ "text": … }`, the nodes as the text of a function `clipboard`, in canonical form, with the `use` they need, the wires between them and their `layout` entries counted from the top-left corner of the selection (notation 2.6). An input wired from outside is left out, or gets a hole (9.1). A node without a name has no entry. Writes nothing, and is not a step of history. `file` can be one of a shipped library, `<labcraft>/scpi/query_f64.lcf`, which nothing else of this section takes: what the nodes name of that library bare is then named by it, with its `use` (`write` is copied as `visa.write`). Nodes of several frames are `params.invalid`. A text above 4 MiB is `file.too_large`, never cut |
-| `fragment.paste` | `file`, `text`, `at`, *`inside`* (the body of the function), *`arm`* (the first arm), *`expected_revision`* | Puts the body of the function that `text` holds into the frame, its top-left corner at `at`, each node that has a `node … at` entry fixed. Of its `layout` section, only the `node` and `wire` entries are taken (notation 2.6). It adds the `use` that the file then needs, and renames a value of the function named after its library (9.2). A name already taken in the function, labels and the outputs of the function included, gets a suffix (N-14), and its readers in the fragment follow; so does a value, the clause, carry or pattern of a structure included, that has a name that R-1 refuses to it: that of a library that the file or `text` imports (`a` for `use a.b`), of a type of the library of the file or of an element; `renamed` lists them. A constant whose name nobody chose (notation 2.7, "Its name") takes the next free name of the same base: `constant9` gives `constant10`, not `constant9_2` (#741). A name that the fragment reads without binding it is left out, or gets a hole (9.1). A `text` that does not parse, or holds no function, is `params.invalid`, with the message of the parser; above 4 MiB, `file.too_large`, as for `file.write`. `names.nodes` gives the names of the nodes pasted, as a command names them; a node without a name, which a command names only by its line, is not in it |
+| `fragment.copy` | `file`, `nodes` | Returns `{ "text": … }`, the nodes as the text of a function `clipboard`, in canonical form, with the `use` they need, the wires between them and their `layout` entries counted from the top-left corner of the selection (notation 2.6). An input wired from outside is left out, or gets a hole (9.1), and the route of its wire stays behind, whatever name the value shares with one of the copy (R-3). Where many nodes are inside one another, many bodies bind one name, or one wire has many names, a command reads only so much: past that, such a route can come too (architecture 12.7). A node without a name has no entry. Writes nothing, and is not a step of history. `file` can be one of a shipped library, `<labcraft>/scpi/query_f64.lcf`, which nothing else of this section takes: what the nodes name of that library bare is then named by it, with its `use` (`write` is copied as `visa.write`). Nodes of several frames are `params.invalid`. A text above 4 MiB is `file.too_large`, never cut |
+| `fragment.paste` | `file`, `text`, `at`, *`inside`* (the body of the function), *`arm`* (the first arm), *`expected_revision`* | Puts the body of the function that `text` holds into the frame, its top-left corner at `at`, each node that has a `node … at` entry fixed. Of its `layout` section, only the `node` and `wire` entries are taken (notation 2.6). It adds the `use` that the file then needs, and renames a value of the function named after its library (9.2). A name already taken in the function, labels and the outputs of the function included, gets a suffix (N-14), and its readers in the fragment follow; so does a value, the clause, carry or pattern of a structure included, that has a name that R-1 refuses to it: that of a library that the file or `text` imports (`a` for `use a.b`), of a type of the library of the file or of an element; `renamed` lists them. A constant whose name nobody chose (notation 2.7, "Its name") takes the next free name of the same base: `constant9` gives `constant10`, not `constant9_2` (#741). A name that the fragment reads without binding it is left out, or gets a hole (9.1), and the route of its wire stays behind, except past what a command reads, as for `fragment.copy`. A `text` that does not parse, or holds no function, is `params.invalid`, with the message of the parser; above 4 MiB, `file.too_large`, as for `file.write`. `names.nodes` gives the names of the nodes pasted, as a command names them; a node without a name, which a command names only by its line, is not in it |
 
 **History, batches and settings**
 
@@ -1196,8 +1196,9 @@ both files.
 - **The nodes** are in one frame, as for `structure.surround` (9.6): the body of the function, of a loop, or an arm;
   a structure goes with all it holds. Nodes of several frames, or none, are `params.invalid`, and so is a `next`, a
   `collect`, a `last` or an `until`, which stays in its loop (R-6). So is a node that reads or writes a panel element
-  (`ui.get`, `ui.set`, spec 10): the elements belong to their call (spec 8.2), and in a new function the node would
-  reach other ones (Q-24).
+  (`ui.get`, `ui.set`, spec 10), or holds an `events` with an arm on one (spec 6.5, R-23): the elements belong to their
+  call (spec 8.2), and in a new function the node would reach other ones (Q-24). A notifier that an arm waits on is a
+  value, and an input as any other.
 - **The new file** is `name.lcf`, in the folder of `file`: the same library, so the call needs no `use`. It holds the
   `use` lines that its body needs, the signature, and the lines of the nodes in the order of the text, what each
   holds (constants, the nodes inside a structure) and the order wires between them; no documentation comment, and no description of an
@@ -1209,8 +1210,10 @@ both files.
 - **Inputs.** Each value that the nodes read and that is bound outside them (an input of the function, a line, a
   carry, an `in` clause, a pattern) is an input, in the order of the text where the nodes first read it, named as
   the value, with no default, of the type that `check` gives it; the new file imports the library that such a type
-  names (`visa.Session`). A value whose type is not known yet, or whose type names a generic variable of the caller,
-  is `params.invalid`, and the message names it: wiring it or typing it comes first. An order wire from outside (`after: #beep`) goes to the call.
+  names (`visa.Session`). Where a body of the nodes hides that name (R-3), its readers read the value of that body,
+  which is no input. A value whose type is not known yet, or whose type names a generic variable of the caller,
+  is `params.invalid`, and the message names it: wiring it or typing it comes first. An order wire from outside
+  (`after: #beep`) goes to the call.
 - **Outputs.** Each value that the nodes bind and that is read outside them, an output of the function included, is
   an output, in the order of the text, named as the value: the call binds the same names, so what reads them outside
   does not change. A labelled node of the selection named by an order wire from outside (`after: #close`) gives its
@@ -1220,9 +1223,10 @@ both files.
 - **The error chain**, as in 9.6: when exactly one value of type `error` enters the nodes and exactly one leaves
   them, and neither another value of the new function nor a type of the library (except an opaque type or an alias of
   one, R-1) bears `err`, they become `err: error = none`, the last input, and
-  `err`, the last output (spec 7). Inside, the readers of the error that entered read `err`, which `renamed` lists; the
-  error that leaves is renamed `err`, or, when the nodes also read it, given by a line `err = e2`, since a reader of
-  `err` reads the input (R-2).
+  `err`, the last output (spec 7). Inside, the readers of the error that entered read `err`; the error that leaves is
+  renamed `err`, or, when the nodes also read it, given by a line `err = e2`, since a reader of `err` reads the input
+  (R-2): an error that leaves under the name `err` takes a suffix there (N-14), `err = err2`. `renamed` lists the errors
+  that took another name.
 - **The call** is one line, where the first line of the nodes was: its positional arguments in the order of the
   inputs, `err:` named, as the examples write it (`raw, dmm2, e2 = read_dmm(resource, err: err)`).
 - **Places.** In the caller, the entries of `layout` of the nodes and of the wires between them leave, and the call
@@ -1230,7 +1234,16 @@ both files.
   the route of a wire that crossed the edge of the selection goes, and the automatic routing draws it. In the new
   function, each node gets an entry, the nodes keeping their places relative to one another, the top-left corner of
   their box where the automatic placement of that function puts the top-left corner of its nodes, and the wires
-  between them keep their `via` points, as for `fragment.paste`.
+  between them keep their `via` points, as for `fragment.paste`. Inside a structure of the nodes, so does the wire of a
+  value from outside, which an input gives there: its points stay as written, in the frame of the arm or of the loop
+  (spec 11), and its entry starts at the name that the value has in the new function, `err` in the error chain. The
+  entry of a value from outside goes when it names no wire there, or several: by a second name that the caller alone
+  gives the value, for example. The same holds for an entry to one of several nodes of one name. Of two entries of one
+  wire, one goes, unless only one of them numbers the input. An entry whose name is now that of an output too goes when
+  it can mean the wire to that output or another, as `wire k -> k` for `k = for k in xs { … }`. Any entry to a node goes
+  when no wire of its name reaches that node. Where many nodes are inside one another, many bodies bind one name, or one
+  wire has many names, the command reads only so much (architecture 12.7). Past that, the route to one of several nodes
+  of one name can be lost, and the other entries that the new function takes are not judged.
 - **What stays.** The `use` lines of the caller stay, as after `node.delete`. The callers of the caller do not
   change: its signature does not.
 - `names.function` gives the name of the new function, `names.file` its file, and `names.node` the call, as a command

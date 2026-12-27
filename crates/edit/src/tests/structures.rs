@@ -2311,6 +2311,75 @@ fn extracted(judge: &dyn Judge, before: &str, nodes: &[&str], name: &str, new_fi
     crate::extract(&files, FILE, &nodes, name, new_file, judge, &Limits::default()).unwrap_or_else(|error| panic!("{error:?}"))
 }
 
+/// [`Typed`], with `twice`, whose two parameters both have the name `p`: a signature under repair.
+struct WithTwice(Typed);
+
+impl Judge for WithTwice {
+    fn callable(&self, file: &str, call: &str) -> Lookup {
+        if call != "twice" {
+            return self.0.callable(file, call);
+        }
+        let mut found = self.0.callable(file, "g");
+        if let Lookup::Found(callable) = &mut found {
+            callable.inputs.iter_mut().for_each(|input| input.name = "p".to_owned());
+        }
+        found
+    }
+    fn errors(&self, file: &str, text: &str) -> Vec<Diagnostic> {
+        self.0.errors(file, text)
+    }
+    fn value_type(&self, file: &str, text: &str, line: u32, name: &str) -> ValueType {
+        self.0.value_type(file, text, line, name)
+    }
+}
+
+/// Spec 11 and commands.md 9.8: the entry of a value from outside goes to the new function when it names one wire there. A parameter is one
+/// input, whether the call gives it by its name, by its position or, in a call under repair, by both, and so are the values of a variadic
+/// parameter, the places of a variant and those of an array, for an entry that numbers none.
+#[test]
+fn an_entry_reads_the_inputs_of_a_node_of_a_new_function() {
+    let judge = WithTwice(typed(&[("ok", TypeKind::Bool), ("x", TypeKind::Other), ("y", TypeKind::Other)]));
+    let selector = "match ok {\n                true => yield x\n                false => yield 1.0\n            }";
+    let mut wrong = Vec::new();
+    // What gives `d`, the entries that go to the new function, and those that name no wire there, or several.
+    for (node, kept, gone) in [
+        ("core.add(x, a: x)", &["x -> d"][..], &[][..]),
+        ("core.add(x, x)", &[], &["x -> d"]),
+        ("core.add(x, x)", &["x -> d.a", "x -> d.b"], &["x -> d", "x -> d.c"]),
+        ("core.add(x, b: x)", &["x -> d.a", "x -> d.b"], &["x -> d"]),
+        ("core.add(x, c: x)", &["x -> d.a", "x -> d.c"], &["x -> d"]),
+        // `core.abs` has no second parameter, and no entry names what its second argument fills.
+        ("core.abs(x, x)", &["x -> d.x"], &["x -> d"]),
+        ("lib.unknown(x, c: x)", &["x -> d.c"], &["x -> d", "x -> d.0", "x -> d.a"]),
+        ("twice(x, x)", &["x -> d"], &[]),
+        ("string.concat(\"\", x, x)", &["x -> d"], &[]),
+        ("string.concat(\"\", x, x)", &["x -> d", "x -> d.parts.0", "x -> d.parts.1"], &["x -> d.first", "x -> d.parts.2"]),
+        // The parameter alone names its values; beside `x -> d`, that entry would be a second one of their wire (`LC5007`).
+        ("string.concat(\"\", x, x)", &["x -> d.parts"], &[]),
+        ("string.concat(\"\", x, parts: x)", &["x -> d", "x -> d.parts.0"], &["x -> d.parts.1"]),
+        ("Point { x: x, y: x }", &["x -> d.x", "x -> d.y"], &["x -> d", "x -> d.0"]),
+        ("Reading.Value(x, x)", &["x -> d", "x -> d.0", "x -> d.1"], &["x -> d.2", "x -> d.value"]),
+        ("[x, x]", &["x -> d", "x -> d.0", "x -> d.1"], &["x -> d.2"]),
+        ("core.abs(x, after: x)", &["x -> d.after", "x -> d.x"], &["x -> d"]),
+        (selector, &["ok -> d", "ok -> d.0", "x -> d.x"], &["ok -> d.1"]),
+    ] {
+        let mut entries: Vec<&str> = kept.iter().chain(gone).copied().collect();
+        // The order of the entries of a file (spec 5.2): by the value, then by the end.
+        entries.sort_unstable();
+        let layout: String = entries.iter().map(|entry| format!("    wire {entry} via (8, 8)\n")).collect();
+        let before = format!(
+            "use core\n\nfn f(x: f64, ok: bool) -> (y: f64) {{\n    y = match ok {{\n        true => {{\n            d = {node}\n            yield d\n        }}\n        false => yield 0.0\n    }}\n}}\n\nlayout {{\n{layout}}}\n"
+        );
+        let edited = extracted(&judge, &before, &["y"], "made", "made.lcf");
+        let made = edited.texts.get("made.lcf").map(String::as_str).unwrap_or_default();
+        let found: Vec<&str> = made.lines().filter_map(|line| line.strip_prefix("    wire ")?.strip_suffix(" via (8, 8)")).collect();
+        if found != kept {
+            wrong.push((node, entries, found.into_iter().map(str::to_owned).collect::<Vec<_>>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Commands.md 9.8: the call takes the name of the node extracted, which `d = x` has too, and so its label; it has one entry
 /// (`LC5007`), and the wire into the node loses its route.
 #[test]
@@ -2372,19 +2441,95 @@ fn a_node_in_an_arm_is_no_corner_of_the_new_function() {
 }
 
 /// Spec R-23: the source of an arm is an element of the panel, or an element parameter, even if a value has its name. So the notifier `quit`
-/// is no output when it goes without the `events`, and no input when the `events` goes. R-1 refuses to a value the name of an element.
+/// is no output when it goes without the `events`, and the `events` stays with the element (commands.md 9.8). R-1 refuses to a value the name
+/// of an element.
 #[test]
-fn an_element_that_an_events_waits_on_is_neither_an_input_nor_an_output() {
+fn an_element_that_an_events_waits_on_is_no_value_of_its_name() {
     let judge = typed(&[("quit", TypeKind::Other)]);
     let waits = waiting_on("quit", "#wait: _ = loop", "stop", "", "");
     let made = "    #q: quit = notifier.new(initial: false)\n";
     for (inputs, panel) in [("", "\npanel {\n    control quit: button\n}\n"), ("quit: element bool", "")] {
         let program = |lines: &str| format!("use notifier\n\nfn f({inputs}) -> () {{\n{lines}}}\n{panel}");
-        for (node, rest) in [("#q", waits.as_str()), ("#wait", made)] {
-            let edited = extracted(&judge, &program(&format!("{made}{waits}")), &[node], "part", "part.lcf");
-            assert_eq!(edited.texts.get(FILE), Some(&text(&program(&format!("    #part: part()\n{rest}")))), "{node}");
-        }
+        let before = program(&format!("{made}{waits}"));
+        let edited = extracted(&judge, &before, &["#q"], "part", "part.lcf");
+        assert_eq!(edited.texts.get(FILE), Some(&text(&program(&format!("    #part: part()\n{waits}")))), "{inputs}");
+        let before = text(&before);
+        let mut files = Files::new();
+        files.insert(FILE, &before);
+        let stays = crate::extract(&files, FILE, &["#wait".to_owned()], "part", "part.lcf", &judge, &Limits::default());
+        assert_eq!(
+            stays.map(|edited| edited.texts).map_err(|error| (error.code, error.parameter)),
+            Err(("params.invalid", Some("nodes"))),
+            "{inputs}"
+        );
     }
+}
+
+/// The entries of a function made of a `match` of many arms, which all bind the name `k`: the route of each `k` and of the input `m` in its
+/// arm goes to the new function, and the caller keeps none. This test guards against a timeout: a walk of the function, or of the values of
+/// the name `k`, for each entry takes far longer. It asserts no bound on the cost.
+#[test]
+fn the_routes_of_many_arms_go_to_a_new_function() {
+    let arms = 2_000;
+    let judge = typed(&[("m", TypeKind::Other), ("n", TypeKind::Other), ("s", TypeKind::Other)]);
+    let lines: String = (0..arms)
+        .map(|at| {
+            let pattern = if at + 1 == arms { "_".to_owned() } else { at.to_string() };
+            format!("        {pattern} => {{\n            k = core.abs(m)\n            d{at:04} = core.add(k, m)\n            yield d{at:04}\n        }}\n")
+        })
+        .collect();
+    let wires: String = (0..arms).flat_map(|at| ["k", "m"].map(|name| format!("    wire {name} -> d{at:04} via (8, 8)\n"))).collect();
+    let before = format!("use core\n\nfn f(m: f64, s: i32) -> (n: f64) {{\n    n = match s {{\n{lines}    }}\n}}\n\nlayout {{\n{wires}}}\n");
+    let edited = extracted(&judge, &before, &["n"], "take", "take.lcf");
+    let routes = |file: &str| edited.texts.get(file).map_or(0, |text| text.lines().filter(|line| line.starts_with("    wire ")).count());
+    assert_eq!((routes(FILE), routes("take.lcf")), (0, 2 * arms));
+}
+
+/// Many lines `a = v` give one wire as many names, and each element of `d` reads that wire (spec 11). The reads of a wire are paid from the
+/// budget of the entries for each name, before they are walked: a few names leave enough for `z -> d.0`, which names no wire and goes, and
+/// many leave nothing, so that the entry stays. The entry of each other name goes to the new function both times.
+#[test]
+fn the_names_of_one_wire_are_paid_from_the_budget_of_the_entries() {
+    let judge = Drawn(typed(&[("v", TypeKind::Other)]));
+    let routes_of = |names: usize| {
+        let lines: String = (0..names).map(|at| format!("    a{at:04} = v\n")).collect();
+        let wires: String = (0..names).map(|at| format!("    wire a{at:04} -> d.{at} via (8, 8)\n")).collect();
+        let array = vec!["v"; names].join(", ");
+        let before = format!(
+            "use core\n\nfn f(v: f64) -> (y: f64) {{\n{lines}    d = [{array}]\n    y = core.abs(v)\n    z = core.abs(v)\n}}\n\nlayout {{\n    \
+             node d at (200, 80)\n    node z at (40, 80)\n{wires}    wire z -> d.0 via (8, 8)\n}}\n"
+        );
+        let mut nodes: Vec<String> = (0..names).map(|at| format!("a{at:04}")).collect();
+        nodes.extend(["d".to_owned(), "z".to_owned()]);
+        let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
+        let edited = extracted(&judge, &before, &nodes, "take", "take.lcf");
+        let made = edited.texts.get("take.lcf").map(String::as_str).unwrap_or_default();
+        let count = |start: &str| made.lines().filter(|line| line.starts_with(start)).count();
+        (count("    wire a"), count("    wire z"))
+    };
+    assert_eq!([routes_of(8), routes_of(800)], [(8, 0), (800, 1)]);
+}
+
+/// The value `x` crosses each of many loops, one in the other, to the calls of the innermost: past the budget of the entries, each route
+/// inside the outermost loop still goes to the new function. This test guards against a timeout, and asserts no bound on the cost.
+#[test]
+fn the_routes_across_deep_loops_go_to_a_new_function() {
+    let (loops, calls) = (200, 500);
+    let mut text = String::from("use core\n\nfn f(x: f64, xs: [f64]) -> (s0: f64) {\n");
+    text.extend((0..loops).map(|depth| format!("s{depth} = for i{depth} in xs {{\n")));
+    text.extend((0..calls).map(|call| format!("a{call} = core.add(x, 1)\n")));
+    text.push_str("last a0\n}\n");
+    text.extend((1..loops).rev().map(|depth| format!("last s{depth}\n}}\n")));
+    text.push_str("}\n\nlayout {\n    wire x -> a0 via (8, 8)\n");
+    text.extend((0..loops).map(|depth| format!("    wire x -> s{depth}.x via (8, 8)\n")));
+    text.push_str("}\n");
+    let extracted = move || {
+        let judge = typed(&[("s0", TypeKind::Other), ("x", TypeKind::Other), ("xs", TypeKind::Other)]);
+        let edited = extracted(&judge, &text, &["s0"], "take", "take.lcf");
+        let routes = |file: &str| edited.texts.get(file).map_or(0, |text| text.lines().filter(|line| line.starts_with("    wire x -> ")).count());
+        assert_eq!((routes(FILE), routes("take.lcf")), (0, loops));
+    };
+    std::thread::Builder::new().stack_size(labcraft_format::STACK_SIZE).spawn(extracted).unwrap().join().unwrap();
 }
 
 /// Commands.md 9.8: the wires between the nodes keep their routes. The notifier `e2` of the loop, which hides the error `e2` that leaves

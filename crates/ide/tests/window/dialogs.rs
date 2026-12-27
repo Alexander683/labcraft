@@ -299,6 +299,32 @@ pub(super) fn close_question(harness: &mut Harness<'_, State>) {
     steps(harness, 3);
 }
 
+/// Another window has the focus, as after Alt+Tab. Whether the question of [`question`] is in front as the window loses the focus, then
+/// for a while, and as the window is about to have the focus again.
+pub(super) fn another_window_has_the_focus(harness: &mut Harness<'_, State>, [before, meanwhile, after]: [bool; 3]) {
+    let asks = |harness: &mut Harness<'_, State>, asked: bool| {
+        if asked {
+            question(harness);
+        } else {
+            harness.state_mut().ide.set_agent_questions(Vec::new());
+        }
+        steps(harness, 4);
+        assert_eq!(says(harness, ASKED), asked, "CONTROL: whether the question is open");
+    };
+    asks(harness, before);
+    harness.input_mut().focused = false;
+    steps(harness, 2);
+    asks(harness, meanwhile);
+    asks(harness, after);
+}
+
+/// The window has the focus again, and the question, if there is one, is closed after that.
+pub(super) fn the_window_has_the_focus_again(harness: &mut Harness<'_, State>) {
+    harness.input_mut().focused = true;
+    steps(harness, 2);
+    close_question(harness);
+}
+
 /// Whether a row is named `text`, or a field holds `text`.
 fn shows(harness: &Harness<'_, State>, text: &'static str) -> bool {
     let row =
@@ -1037,17 +1063,9 @@ fn the_palette_over_a_field_writes_it() {
     assert_eq!(split(&harness), split_with("3.1"), "once the palette is closed");
 }
 
-/// `Save`, run from the palette over a question, enters the field as Enter does. It also enters a source clicked in the list of a
-/// field in the frame where the question comes.
-#[test]
-fn save_from_the_palette_over_a_question_writes_a_field() {
-    let mut harness = typed_in_its_box("3.1");
-    question(&mut harness);
-    steps(&mut harness, 4);
-    run_in_palette(&mut harness, "ide.save {}");
-    assert!(says(&harness, ASKED), "the question is still open");
-    assert_eq!(split(&harness), split_with("3.1"));
-
+/// The field of [`source_of_an_arm`], the source `gain` clicked in its list in the frame where a question comes: the field holds it, and
+/// waits behind the question for the keyboard.
+fn source_clicked_as_a_question_comes() -> Harness<'static, State> {
     let mut harness = source_of_an_arm();
     let row = harness
         .query_all_by(|node| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|label| label == "gain"))
@@ -1060,7 +1078,22 @@ fn save_from_the_palette_over_a_question_writes_a_field() {
     harness.input_mut().events.extend([egui::Event::PointerMoved(row), button(true), button(false)]);
     steps(&mut harness, 4);
     assert!(says(&harness, ASKED) && holds(&harness, "gain"), "the question is open, and the field holds the source clicked");
-    assert_eq!(text_of(&harness, arms::path()), before, "nothing is written before `Save`");
+    assert_eq!(text_of(&harness, arms::path()), before, "nothing is written behind the question");
+    harness
+}
+
+/// `Save`, run from the palette over a question, enters the field as Enter does. It also enters a source clicked in the list of a
+/// field in the frame where the question comes.
+#[test]
+fn save_from_the_palette_over_a_question_writes_a_field() {
+    let mut harness = typed_in_its_box("3.1");
+    question(&mut harness);
+    steps(&mut harness, 4);
+    run_in_palette(&mut harness, "ide.save {}");
+    assert!(says(&harness, ASKED), "the question is still open");
+    assert_eq!(split(&harness), split_with("3.1"));
+
+    let mut harness = source_clicked_as_a_question_comes();
     run_in_palette(&mut harness, "ide.save {}");
     assert_eq!(body_of(&text_of(&harness, arms::path())), arms::with_arm("gain => yield 0.0"));
 }
@@ -1202,4 +1235,205 @@ fn a_dialog_stays_in_a_window_as_narrow_as_a_column() {
             inside(&harness, label);
         }
     }
+}
+
+/// How many commands that can change a file the window sent.
+fn edits_sent(harness: &Harness<'_, State>) -> usize {
+    harness.state().host.sent.borrow().iter().filter(|(id, params)| labcraft_engine::gesture::waits(id, params)).count()
+}
+
+/// Another window has the focus for a while, with a question that comes meanwhile, that goes, that does both, or with none: a field in
+/// place keeps its text and writes nothing. Once the window has the focus again and no question is in front, what is typed goes on at its
+/// cursor, and its key writes the field once.
+#[test]
+fn a_field_in_place_goes_on_once_its_window_has_the_focus_again() {
+    let mut wrong = Vec::new();
+    for InPlace { name, open, file, typed: text, written, held } in fields_in_place() {
+        let (half, rest) = text.split_at(text.len() - 1);
+        for asked in [[false, false, false], [false, true, true], [false, true, false], [true, false, false]] {
+            let case = format!("{name}, a question before, meanwhile and after: {asked:?}");
+            let mut harness = open();
+            typed(&mut harness, half);
+            let (before, edits) = (text_of(&harness, file), edits_sent(&harness));
+            another_window_has_the_focus(&mut harness, asked);
+            if text_of(&harness, file) != before || edits_sent(&harness) != edits || !holds(&harness, half) {
+                wrong.push(format!("{case}: written, or its text lost, while another window has the focus"));
+                continue;
+            }
+            the_window_has_the_focus_again(&mut harness);
+            typed(&mut harness, rest);
+            harness.key_press_modifiers(held, Key::Enter);
+            steps(&mut harness, 4);
+            let (after, times) = (text_of(&harness, file), edits_sent(&harness) - edits);
+            if body_of(&after) != body_of(&written) || times != 1 {
+                wrong.push(format!("{case}: expected {written:?}, the file holds {after:?}, sent {times} times"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A question comes, and quick insertion opens in front of it, by its command, with `mul` typed in its search. Whether the list has that.
+fn list_in_front_of_a_question(harness: &mut Harness<'_, State>) -> bool {
+    question(harness);
+    steps(harness, 4);
+    harness.state_mut().ide.ask("ide.quick_insert");
+    steps(harness, 4);
+    typed(harness, "mul");
+    says(harness, ASKED) && holds(harness, "mul")
+}
+
+/// A field in place of the canvas is open when a question comes, and quick insertion opens in front of the question, by its command: once
+/// the question is closed, what is typed still goes to the search of the list, and the edit of the field ends as on a click elsewhere,
+/// which writes it once.
+#[test]
+fn a_list_in_use_keeps_the_keyboard_from_a_field_in_place_once_a_question_is_closed() {
+    let mut wrong = Vec::new();
+    for InPlace { name, open, file, typed: text, written, .. } in fields_in_place() {
+        let mut harness = open();
+        typed(&mut harness, text);
+        let edits = edits_sent(&harness);
+        if !list_in_front_of_a_question(&mut harness) || !holds(&harness, text) || edits_sent(&harness) != edits {
+            wrong.push(format!("CONTROL, {name}: the list is open in front of the question, and the field open still, not written"));
+            continue;
+        }
+        close_question(&mut harness);
+        typed(&mut harness, "zz");
+        steps(&mut harness, 4);
+        let (kept, after, times) = (holds(&harness, "mulzz"), text_of(&harness, file), edits_sent(&harness) - edits);
+        if !kept || body_of(&after) != body_of(&written) || times != 1 {
+            wrong.push(format!("{name}: the list holds what is typed: {kept}, sent {times} times, expected {written:?}, the file holds {after:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A source clicked in the list of its field as a question comes: the field waits for the keyboard since then, but leaves it to a list in
+/// use once the question is closed, and is written once.
+#[test]
+fn a_source_clicked_as_a_question_comes_is_written_under_a_list_in_use() {
+    let mut harness = source_clicked_as_a_question_comes();
+    assert!(list_in_front_of_a_question(&mut harness), "CONTROL: the list is open in front of the question");
+    close_question(&mut harness);
+    typed(&mut harness, "zz");
+    steps(&mut harness, 4);
+    let found = (holds(&harness, "mulzz"), sent(&harness, "structure.set_patterns"));
+    assert_eq!(found, (true, 1), "whether the list holds what is typed, and how many times the field is sent");
+    assert_eq!(body_of(&text_of(&harness, arms::path())), arms::with_arm("gain => yield 0.0"));
+}
+
+/// A field in place with nothing typed in it closes once the question is closed, if a list is in use: it writes nothing, and the list keeps
+/// the keyboard.
+#[test]
+fn a_field_in_place_left_as_it_was_closes_under_a_list_in_use_once_a_question_is_closed() {
+    let mut harness = constant_at("100 %");
+    assert!(list_in_front_of_a_question(&mut harness), "CONTROL: the list is open in front of the question");
+    close_question(&mut harness);
+    typed(&mut harness, "zz");
+    steps(&mut harness, 4);
+    let open = harness.state_mut().ide.shown_canvas("main").is_some_and(|(canvas, _)| canvas.field_open());
+    let found = (holds(&harness, "mulzz"), open, edits_sent(&harness));
+    assert_eq!(found, (true, false, 0), "whether the list holds what is typed, whether the field is open, how many times it is sent");
+}
+
+/// Enter and Escape close a field in place, and the canvas has the keyboard again: Ctrl+A selects every node.
+#[test]
+fn the_canvas_has_the_keyboard_again_once_a_field_in_place_closes() {
+    for (key, value) in [(Key::Enter, "3.1"), (Key::Escape, "2.0")] {
+        let mut harness = typed_in_its_box("3.1");
+        press(&mut harness, &[key]);
+        steps(&mut harness, 4);
+        assert_eq!(split(&harness), split_with(value), "CONTROL, {key:?}: the field is closed");
+        assert!(selection(&harness).nodes.len() < 2, "CONTROL, {key:?}: not every node is selected");
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        steps(&mut harness, 3);
+        assert_eq!(selection(&harness).nodes.len(), 2, "{key:?}");
+    }
+}
+
+/// Escape in the frame in which the question goes away, or in the next one, in which the field takes the keyboard back, closes the list in
+/// front, and not the field: its key still writes what was typed, once.
+#[test]
+fn escape_as_a_question_is_closed_closes_the_list_and_not_the_field_in_place() {
+    let mut wrong = Vec::new();
+    for InPlace { name, open, file, typed: text, written, held } in fields_in_place() {
+        for frames in [0, 1] {
+            let case = format!("{name}, {frames} after");
+            let mut harness = open();
+            typed(&mut harness, text);
+            let edits = edits_sent(&harness);
+            if !list_in_front_of_a_question(&mut harness) {
+                wrong.push(format!("CONTROL, {case}: the list is open in front of the question"));
+                continue;
+            }
+            harness.state_mut().ide.set_agent_questions(Vec::new());
+            steps(&mut harness, frames);
+            for pressed in [true, false] {
+                let event =
+                    egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed, repeat: false, modifiers: Modifiers::NONE };
+                harness.input_mut().events.push(event);
+            }
+            steps(&mut harness, 4);
+            if holds(&harness, "mul") || !holds(&harness, text) || edits_sent(&harness) != edits {
+                let (list, field, times) = (holds(&harness, "mul"), holds(&harness, text), edits_sent(&harness) - edits);
+                wrong.push(format!("{case}: the list is open: {list}, the field holds its text: {field}, sent {times} times"));
+                continue;
+            }
+            harness.key_press_modifiers(held, Key::Enter);
+            steps(&mut harness, 4);
+            let (after, times) = (text_of(&harness, file), edits_sent(&harness) - edits);
+            if body_of(&after) != body_of(&written) || times != 1 {
+                wrong.push(format!("{case}: expected {written:?}, the file holds {after:?}, sent {times} times"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The command of a field in place that a list in use ends once the question is closed can be refused: the list keeps the keyboard while it
+/// is open, and the field, open still with its text, has it once the list is closed, all of its text selected.
+#[test]
+fn a_field_in_place_refused_under_a_list_in_use_leaves_it_the_keyboard() {
+    let mut harness = typed_in_its_box("3.0 +");
+    assert!(list_in_front_of_a_question(&mut harness), "CONTROL: the list is open in front of the question");
+    close_question(&mut harness);
+    typed(&mut harness, "zz");
+    steps(&mut harness, 4);
+    let found = (holds(&harness, "mulzz"), sent(&harness, "input.set_constant"), holds(&harness, "3.0 +"));
+    assert_eq!(found, (true, 1, true), "whether the list holds what is typed, how many times the field is sent, whether it holds its text");
+    assert_eq!(split(&harness), in_its_box::SPLIT, "CONTROL: `3.0 +` reads as no value");
+    press(&mut harness, &[Key::Escape]);
+    assert!(!holds(&harness, "mulzz") && holds(&harness, "3.0 +"), "Escape closes the list, and not the field");
+    typed(&mut harness, "3.1");
+    press(&mut harness, &[Key::Enter]);
+    assert_eq!(split(&harness), split_with("3.1"), "once the list is closed");
+}
+
+/// With no list, a field that a click on the canvas ends and whose command is refused takes the keyboard back from the canvas.
+#[test]
+fn a_field_in_place_refused_takes_the_keyboard_from_the_canvas() {
+    let mut harness = typed_in_its_box("3.0 +");
+    assert_eq!(ended_by(&mut harness, End::Elsewhere), in_its_box::SPLIT, "CONTROL: `3.0 +` reads as no value");
+    assert_eq!(sent(&harness, "input.set_constant"), 1, "CONTROL: the click sends the field");
+    typed(&mut harness, "3.1");
+    press(&mut harness, &[Key::Enter]);
+    assert_eq!(split(&harness), split_with("3.1"));
+}
+
+/// The field of a source has a list of its own under it: open still under a list in use, since its command is refused, it leaves that list
+/// the arrows, and Enter sends what it holds once the list is closed, and not a row chosen meanwhile.
+#[test]
+fn the_sources_of_a_field_refused_leave_the_arrows_to_a_list_in_use() {
+    let mut harness = source_of_an_arm();
+    typed(&mut harness, "gain(");
+    assert!(list_in_front_of_a_question(&mut harness), "CONTROL: the list is open in front of the question");
+    close_question(&mut harness);
+    steps(&mut harness, 4);
+    assert_eq!(sent(&harness, "structure.set_patterns"), 1, "the field is sent once");
+    assert!(holds(&harness, "gain("), "CONTROL: `gain(` reads as no arm, and the field stays open");
+    press(&mut harness, &[Key::ArrowDown, Key::Escape]);
+    assert!(!holds(&harness, "mul"), "CONTROL: the list is closed");
+    press(&mut harness, &[Key::Enter]);
+    steps(&mut harness, 4);
+    assert_eq!((holds(&harness, "gain("), sent(&harness, "structure.set_patterns")), (true, 2));
 }

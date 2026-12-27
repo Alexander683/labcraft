@@ -2,14 +2,22 @@
 //! "Dialogs"): the question writes nothing, and neither does a key pressed behind it, nor the click that answers it. Once it is
 //! closed, a field has the keyboard again, its text and its selection as they were, and its key writes it. A `CONTROL` that
 //! fails says nothing of the question; a `DEFECT` is what the question wrote. Each text expected is written by hand, from the
-//! text of the file before the question and the command that the field sends (commands.md 6.7, 9.4 and 9.9). The last tests are of
-//! a field of the `Inspector` whose node is renamed, with a question or none.
+//! text of the file before the question and the command that the field sends (commands.md 6.7, 9.4 and 9.9). The same fields are
+//! tried while another window has the focus. Then come the documentation of a type whose tab closes, or whose window does, with its text
+//! half typed, a field of the `Inspector` whose node is renamed, with a question or none, and a field of one window while the user goes to
+//! another.
 
-use super::dialogs::{ASKED, close_question, on_a_button, press, question, says, typed};
+use super::dialogs::{
+    ASKED, another_window_has_the_focus, close_question, on_a_button, press, question, says, the_window_has_the_focus_again, typed,
+};
 use super::*;
 use egui::accesskit::Role;
 
 const STEP: &str = "labcraft 1\n\ntype Step = struct { low: f64, high: f64 }\n";
+/// [`STEP`] once its documentation is written.
+const DOCUMENTED: &str = "labcraft 1\n\n/// A step.\ntype Step = struct { low: f64, high: f64 }\n";
+/// [`STEP`] as another editor saved it half changed: it does not read.
+const HALF_SAVED: &str = "labcraft 1\n\ntype Step = struct { low: f64\n";
 
 /// The files that a test reads, each with its text; none for a file that is not there.
 type Files<'a> = &'a [(&'a str, Option<&'a str>)];
@@ -24,6 +32,11 @@ fn assert_files(harness: &Harness<'_, State>, files: Files<'_>, why: &str) {
 fn holds(harness: &Harness<'_, State>, text: &str) -> bool {
     let roles = [Role::TextInput, Role::MultilineTextInput, Role::SpinButton];
     roles.into_iter().any(|role| harness.query_all_by_role(role).any(|node| node.value().as_deref() == Some(text)))
+}
+
+/// A field holds `text`, or is that of a size, which says its unit after the number while the field has no keyboard.
+fn holds_or_shows(harness: &Harness<'_, State>, text: &str) -> bool {
+    holds(harness, text) || holds(harness, &format!("{text} places"))
 }
 
 /// The question comes, once the answers under way have come, and stays five frames with no key pressed.
@@ -904,8 +917,7 @@ fn asked_over(harness: &mut Harness<'static, State>, field: &Outside, (key, fram
     }
     steps(harness, 5);
     assert!(says(harness, ASKED), "CONTROL, {}: the question is open", field.name);
-    // A size says its unit while its field has no keyboard.
-    let held = holds(harness, field.typed) || holds(harness, &format!("{} places", field.typed));
+    let held = holds_or_shows(harness, field.typed);
     if field.files(harness) != files || sent(harness, field.command) != 0 {
         return Some(format!("{}: written behind the question", field.name));
     }
@@ -1110,7 +1122,7 @@ fn a_field_left_as_it_was_takes_what_an_agent_writes() {
             let files = field.files(&harness);
             assert_ne!(files, before, "CONTROL, {name}: the agent wrote");
             close_question(&mut harness);
-            let held = holds(&harness, value) || holds(&harness, &format!("{value} places"));
+            let held = holds_or_shows(&harness, value);
             let lock = gesture(&harness);
             click_at(&mut harness, egui::pos2(640.0, 795.0), Modifiers::NONE);
             steps(&mut harness, 4);
@@ -1143,15 +1155,20 @@ fn a_text_changed_stays_when_an_agent_writes_behind_a_question() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The numbers of [`written_by_an_agent`], each with what the user then types over it.
+fn numbers_written_by_an_agent() -> impl Iterator<Item = (&'static str, &'static str, Value, &'static str)> {
+    written_by_an_agent().into_iter().filter_map(|(name, command, params, _)| match name {
+        "the width of an element" => Some((name, command, params, "176")),
+        "the top size of a block" => Some((name, command, params, "7")),
+        _ => None,
+    })
+}
+
 /// A number left as it was, all of it selected, takes a longer one with all of that selected: what is typed is the whole number.
 #[test]
 fn a_number_that_an_agent_changed_is_typed_over_whole() {
     let mut wrong = Vec::new();
-    for (name, command, params, number) in written_by_an_agent().into_iter().filter_map(|(name, command, params, _)| match name {
-        "the width of an element" => Some((name, command, params, "176")),
-        "the top size of a block" => Some((name, command, params, "7")),
-        _ => None,
-    }) {
+    for (name, command, params, number) in numbers_written_by_an_agent() {
         let field = outside_named(name);
         for closed_before in [false, true] {
             let mut harness = (field.open)();
@@ -1233,23 +1250,390 @@ fn the_form_of_a_type_has_its_keys_once_the_member_typed_is_gone() {
     assert_eq!(text_of(&harness, "/p/Step.lct"), "labcraft 1\n\ntype Step = struct { floor: f64 }\n");
 }
 
+/// Another editor saves `Step.lct`, and the window reads it.
+fn saved_elsewhere(harness: &mut Harness<'static, State>, text: &str) {
+    harness.state().host.memory.put("/p/Step.lct", text);
+    harness.state().host.session.borrow_mut().files_changed();
+    steps(harness, 8);
+}
+
 /// A type file that does not read for a moment, saved half changed by another editor, takes no name typed away: the text is there
 /// again with the form.
 #[test]
 fn the_name_of_a_member_comes_back_with_a_form_that_reads_again() {
     let mut harness = name_of_a_member();
     typed(&mut harness, "least");
-    let saved = |harness: &mut Harness<'static, State>, text: &str| {
-        harness.state().host.memory.put("/p/Step.lct", text);
-        harness.state().host.session.borrow_mut().files_changed();
-        steps(harness, 8);
-    };
-    saved(&mut harness, "labcraft 1\n\ntype Step = struct { low: f64\n");
+    saved_elsewhere(&mut harness, HALF_SAVED);
     assert!(says(&harness, "This file does not read") && !holds(&harness, "least"), "CONTROL: the form is not shown");
-    saved(&mut harness, STEP);
+    saved_elsewhere(&mut harness, STEP);
     assert!(says(&harness, "Name of high"), "CONTROL: the form is shown again");
     assert!(holds(&harness, "least"), "the text typed is lost");
     assert_eq!(sent(&harness, "type.rename_member"), 0);
+}
+
+/// `A step.` typed in the documentation of [`STEP`], and another window has the focus.
+fn half_documented() -> Harness<'static, State> {
+    let mut harness = documentation_of_a_type();
+    typed(&mut harness, "A step.");
+    assert!(holds(&harness, "A step."), "CONTROL: the field holds what is typed");
+    harness.input_mut().focused = false;
+    steps(&mut harness, 2);
+    harness
+}
+
+/// The session runs a command that no key and no click of the window asked, and no frame follows.
+fn runs_unseen(harness: &Harness<'static, State>, command: &str, params: &Value) {
+    harness.state().host.session.borrow_mut().execute(command, params).unwrap();
+}
+
+/// [`runs_unseen`], and the frames that follow.
+fn runs(harness: &mut Harness<'static, State>, command: &str, params: &Value) {
+    runs_unseen(harness, command, params);
+    steps(harness, 4);
+}
+
+/// `Step.lct` holds `text`, and the window sent its documentation once, written or refused.
+fn assert_sent_once(harness: &Harness<'_, State>, text: &str) {
+    assert_eq!(text_of(harness, "/p/Step.lct"), text);
+    assert_eq!(sent(harness, "type.set_doc"), 1, "how many times the documentation is sent");
+}
+
+/// The documentation of a type half typed is written when every tab of the window closes.
+#[test]
+fn the_documentation_of_a_type_is_written_when_every_tab_closes() {
+    let mut harness = half_documented();
+    runs(&mut harness, "view.close_all", &json!({}));
+    assert_sent_once(&harness, DOCUMENTED);
+}
+
+/// The tab of the type is behind another one while an agent renames a field: the documentation is written into the file as it now is.
+#[test]
+fn the_documentation_of_a_type_behind_another_tab_is_written_in_the_file_as_it_is() {
+    let mut harness = half_documented();
+    runs(&mut harness, "view.show_function", &json!({ "function": "main" }));
+    agent_does(&mut harness, "type.rename_member", &json!({ "file": "Step.lct", "member": "low", "name": "floor" }));
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert_sent_once(&harness, "labcraft 1\n\n/// A step.\ntype Step = struct { floor: f64, high: f64 }\n");
+}
+
+/// An agent renames a field, and no frame comes before the view goes away: its tab closes at once, or LabCraft closes, minimized. The
+/// documentation is written beside the new name.
+#[test]
+fn the_documentation_of_a_type_is_written_in_a_file_that_the_window_has_not_read_again() {
+    for exits in [false, true] {
+        let mut harness = half_documented();
+        runs_unseen(&harness, "type.rename_member", &json!({ "file": "Step.lct", "member": "low", "name": "floor" }));
+        if exits {
+            let State { ide, host, .. } = harness.state_mut();
+            ide.before_exit(host);
+        } else {
+            runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        }
+        assert_sent_once(&harness, "labcraft 1\n\n/// A step.\ntype Step = struct { floor: f64, high: f64 }\n");
+    }
+}
+
+/// [`STEP`] with another documentation than `A step.`, the one half typed.
+const OTHER: &str = "labcraft 1\n\n/// Another step.\ntype Step = struct { low: f64, high: f64 }\n";
+/// What the status bar says of a documentation typed when another one was written meanwhile.
+const OVERTAKEN: &str = "the documentation typed is not written, since that of the file changed meanwhile";
+
+/// How [`OTHER`] is written while `A step.` is half typed, and the window then.
+type Meanwhile = (&'static str, fn() -> Harness<'static, State>);
+
+const MEANWHILE: [Meanwhile; 3] = [
+    ("by an agent", || {
+        let mut harness = half_documented();
+        agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "Another step." }));
+        harness
+    }),
+    ("by an agent, and the window has not read it", || {
+        let harness = half_documented();
+        runs_unseen(&harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "Another step." }));
+        harness
+    }),
+    ("in the view `Text`, where the user repairs a file saved half changed", || {
+        let mut harness = half_documented();
+        saved_elsewhere(&mut harness, HALF_SAVED);
+        assert!(says(&harness, "This file does not read"), "CONTROL: the form is not shown");
+        harness.input_mut().focused = true;
+        steps(&mut harness, 2);
+        harness.get_by_label("Show the text").click();
+        steps(&mut harness, 4);
+        assert!(!says(&harness, "This file does not read"), "CONTROL: the view `Text` is shown");
+        agent_does(&mut harness, "text.save", &json!({ "path": "Step.lct", "text": OTHER }));
+        harness
+    }),
+];
+
+/// Another documentation was written since the user started to type: the tab closes, and that one stays. The session refuses the one
+/// typed, which is then in the journal, and the status bar says that it is not written.
+#[test]
+fn a_documentation_written_meanwhile_stays_when_the_tab_of_its_type_closes() {
+    let mut wrong = Vec::new();
+    for (case, open) in MEANWHILE {
+        let mut harness = open();
+        assert_eq!(text_of(&harness, "/p/Step.lct"), OTHER, "CONTROL, {case}");
+        runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        let (found, times) = (text_of(&harness, "/p/Step.lct"), sent(&harness, "type.set_doc"));
+        let said = says(&harness, &format!("Step.lct: {OVERTAKEN}"));
+        if found != OTHER || times != 1 || !said {
+            wrong.push(format!("{case}: the file holds {found:?}, sent {times} times, the status bar says it: {said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same when LabCraft closes, with no window left to say it.
+#[test]
+fn a_documentation_written_meanwhile_stays_when_the_app_ends() {
+    let mut wrong = Vec::new();
+    for (case, open) in MEANWHILE {
+        let mut harness = open();
+        let State { ide, host, .. } = harness.state_mut();
+        ide.before_exit(host);
+        let (found, times) = (text_of(&harness, "/p/Step.lct"), sent(&harness, "type.set_doc"));
+        if found != OTHER || times != 1 {
+            wrong.push(format!("{case}: the file holds {found:?}, sent {times} times"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// [`OTHER`] stays, its form shows it, and the status bar says that `A step.` is not written.
+fn assert_other_stays(harness: &Harness<'_, State>) {
+    assert_sent_once(harness, OTHER);
+    assert!(holds(harness, "Another step."), "the field shows the documentation of the file");
+    assert!(says(harness, OVERTAKEN), "the status bar says that the one typed is not written");
+}
+
+/// The file is saved half changed, then whole with another documentation: the form is drawn again, and that documentation stays.
+#[test]
+fn a_documentation_written_meanwhile_stays_once_its_file_reads_again() {
+    let mut harness = half_documented();
+    saved_elsewhere(&mut harness, HALF_SAVED);
+    assert!(says(&harness, "This file does not read"), "CONTROL: the form is not shown");
+    saved_elsewhere(&mut harness, OTHER);
+    assert_other_stays(&harness);
+}
+
+/// Whether each pass of egui draws the widget `id`. A frame can take two passes, the first one never shown.
+struct Drawn {
+    id: egui::Id,
+    passes: Arc<Mutex<Vec<bool>>>,
+}
+
+impl egui::Plugin for Drawn {
+    fn debug_name(&self) -> &'static str {
+        "the passes that draw a widget"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let drawn = ui.ctx().viewport(|viewport| viewport.this_pass.widgets.get(self.id).is_some());
+        self.passes.lock().unwrap().push(drawn);
+    }
+}
+
+/// The same when a single pass is without the form: in the next one, egui still says that the field lost the keyboard, as if the user had
+/// left it.
+#[test]
+fn a_documentation_written_meanwhile_stays_after_one_pass_without_the_form_of_its_type() {
+    let mut harness = half_documented();
+    let id = harness.ctx.memory(|memory| memory.focused()).expect("CONTROL: the field has the keyboard");
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    harness.ctx.add_plugin(Drawn { id, passes: passes.clone() });
+    // The window asks for the text half saved, and its answer is held.
+    *harness.state().host.hold.borrow_mut() = Some("file.read");
+    saved_elsewhere(&mut harness, HALF_SAVED);
+    // The answer comes once the file holds another text. The pass that takes it draws no form, and asks for that text, which the next pass has.
+    harness.state().host.memory.put("/p/Step.lct", OTHER);
+    harness.state().host.session.borrow_mut().files_changed();
+    *harness.state().host.hold.borrow_mut() = None;
+    harness.state().host.release();
+    steps(&mut harness, 5);
+    let without = passes.lock().unwrap().iter().filter(|drawn| !**drawn).count();
+    assert_eq!(without, 1, "CONTROL: how many passes do not draw the field");
+    assert_other_stays(&harness);
+}
+
+/// An agent writes another documentation while the tab of the type is behind another one: the tab is shown again, and it stays.
+#[test]
+fn a_documentation_written_meanwhile_stays_once_its_tab_is_shown_again() {
+    let mut harness = half_documented();
+    runs(&mut harness, "view.show_function", &json!({ "function": "main" }));
+    agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "Another step." }));
+    runs(&mut harness, "view.show_file", &json!({ "file": "Step.lct" }));
+    assert_other_stays(&harness);
+}
+
+/// Ctrl+S, and the tab closes before the session has read the file: `Save` answers once the documentation is written.
+#[test]
+fn ctrl_s_waits_for_the_documentation_of_a_tab_closed() {
+    let mut harness = documentation_of_a_type();
+    *harness.state().host.hold.borrow_mut() = Some("file.read");
+    ctrl_s_after(&mut harness, [egui::Event::Text("A step.".to_owned())]);
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert_eq!(sent(&harness, "type.set_doc"), 0, "nothing is sent before the file is read");
+    assert!(!already_written(&harness), "the documentation is not written yet");
+    *harness.state().host.hold.borrow_mut() = None;
+    harness.state().host.release();
+    steps(&mut harness, 4);
+    assert_sent_once(&harness, DOCUMENTED);
+    assert!(already_written(&harness), "it is written");
+}
+
+/// The user comes back to the field, over which an agent wrote another documentation, and clicks elsewhere: theirs is written.
+#[test]
+fn a_click_elsewhere_writes_the_documentation_typed_over_that_of_an_agent() {
+    let mut harness = half_documented();
+    agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "Another step." }));
+    harness.input_mut().focused = true;
+    steps(&mut harness, 3);
+    assert_eq!(text_of(&harness, "/p/Step.lct"), OTHER, "CONTROL: nothing is written before the click");
+    (outside_named("the documentation of a type").end)(&mut harness);
+    assert_sent_once(&harness, DOCUMENTED);
+}
+
+/// The file got the very documentation that the user has typed: the tab closes, nothing is sent, and nothing is said.
+#[test]
+fn a_documentation_typed_that_the_file_holds_already_is_not_sent() {
+    let mut harness = documentation_of_a_type();
+    typed(&mut harness, "A step.");
+    agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "A step." }));
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert_eq!(text_of(&harness, "/p/Step.lct"), DOCUMENTED);
+    assert_eq!(sent(&harness, "type.set_doc"), 0);
+    assert!(!says(&harness, "documentation typed"), "nothing is lost");
+}
+
+/// What the status bar says of a documentation typed whose file is gone.
+const NOT_WRITTEN: &str = "Step.lct: the documentation typed is not written, since the file is no longer in the project";
+
+/// An agent renames the type, whose tab follows its new name: the documentation typed is sent for the file that is gone, and refused, so
+/// that it is in the journal. The status bar says so, and says nothing for a field where nothing is typed.
+#[test]
+fn the_documentation_of_a_type_renamed_is_said_not_written() {
+    let rename = json!({ "file": "Step.lct", "name": "Stage" });
+    let mut harness = documentation_of_a_type();
+    runs(&mut harness, "type.rename", &rename);
+    assert!(!says(&harness, "documentation typed"), "nothing is typed");
+    assert_eq!(sent(&harness, "type.set_doc"), 0, "nothing is typed");
+    let mut harness = half_documented();
+    runs(&mut harness, "type.rename", &rename);
+    assert!(says(&harness, NOT_WRITTEN), "the status bar says it");
+    assert_eq!(sent(&harness, "type.set_doc"), 1);
+    assert_eq!(text_of(&harness, "/p/Stage.lct"), STEP.replace("Step", "Stage"));
+    assert_eq!(file(&harness, "/p/Step.lct"), None);
+}
+
+/// The file held the documentation typed when an agent renamed the type: nothing is lost, sent or said.
+#[test]
+fn a_documentation_typed_that_the_file_held_is_not_sent_once_its_type_is_renamed() {
+    let mut harness = documentation_of_a_type();
+    typed(&mut harness, "A step.");
+    agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "A step." }));
+    runs(&mut harness, "type.rename", &json!({ "file": "Step.lct", "name": "Stage" }));
+    assert_eq!(text_of(&harness, "/p/Stage.lct"), DOCUMENTED.replace("Step", "Stage"));
+    assert_eq!(sent(&harness, "type.set_doc"), 0);
+    assert!(!says(&harness, "documentation typed"), "nothing is lost");
+}
+
+/// The file is gone, and the window has not read that: another command of the form is refused with its own reason.
+#[test]
+fn a_field_of_a_type_removed_from_a_file_gone_is_refused_with_its_own_reason() {
+    let mut harness = type_shown();
+    harness.get_by_label("Move low").click();
+    steps(&mut harness, 3);
+    labcraft_engine::Workspace::remove_file(&*harness.state().host.memory, std::path::Path::new("/p/Step.lct")).unwrap();
+    press(&mut harness, &[Key::Delete]);
+    assert_eq!(sent(&harness, "type.remove_member"), 1, "CONTROL: Delete removes the field");
+    assert!(says(&harness, "`Step.lct` does not exist"), "the reason of the session");
+    assert!(!says(&harness, "documentation typed"));
+}
+
+/// Ctrl+S, and an agent renames the type before the next frame: `Save` does not say that every change is written.
+#[test]
+fn ctrl_s_does_not_answer_for_a_documentation_whose_type_is_renamed() {
+    let mut harness = documentation_of_a_type();
+    ctrl_s_after(&mut harness, [egui::Event::Text("A step.".to_owned())]);
+    runs(&mut harness, "type.rename", &json!({ "file": "Step.lct", "name": "Stage" }));
+    assert!(!already_written(&harness), "the documentation is not written");
+    assert!(says(&harness, NOT_WRITTEN), "the status bar says it");
+}
+
+/// The field had the keyboard, and the user typed nothing: once the tab closes, the documentation that an agent wrote meanwhile stays.
+#[test]
+fn the_documentation_of_a_type_left_as_it_was_is_not_written_when_its_tab_closes() {
+    let mut harness = documentation_of_a_type();
+    runs(&mut harness, "view.show_function", &json!({ "function": "main" }));
+    agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "A step." }));
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert_eq!(text_of(&harness, "/p/Step.lct"), DOCUMENTED);
+    assert_eq!(sent(&harness, "type.set_doc"), 0);
+}
+
+/// The file does not read as its tab closes, and the user typed nothing in the field, which had the keyboard: nothing is sent, nor refused.
+#[test]
+fn a_tab_of_a_type_that_does_not_read_closed_with_nothing_typed_writes_nothing() {
+    let mut harness = documentation_of_a_type();
+    saved_elsewhere(&mut harness, HALF_SAVED);
+    assert!(says(&harness, "This file does not read"), "CONTROL: the form is not shown");
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert_eq!(sent(&harness, "type.set_doc"), 0);
+}
+
+/// The file does not read as its tab closes: the documentation typed is not written, and the status bar says why.
+#[test]
+fn a_documentation_refused_when_its_tab_closes_is_said() {
+    let mut harness = documentation_of_a_type();
+    typed(&mut harness, "A step.");
+    saved_elsewhere(&mut harness, HALF_SAVED);
+    assert!(says(&harness, "This file does not read"), "CONTROL: the form is not shown");
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    assert!(says(&harness, "Step.lct: `Step.lct` does not parse"), "the status bar says why");
+    assert_sent_once(&harness, HALF_SAVED);
+}
+
+/// The documentation is on its way when the tab closes, against a file that changed: the refusal, which comes after, is said.
+#[test]
+fn a_documentation_refused_after_its_tab_closed_is_said() {
+    let mut harness = documentation_of_a_type();
+    typed(&mut harness, "A step.");
+    // The window has not read this one yet.
+    let changed = STEP.replace("high", "top");
+    harness.state().host.memory.put("/p/Step.lct", changed.as_str());
+    *harness.state().host.hold.borrow_mut() = Some("type.set_doc");
+    (outside_named("the documentation of a type").end)(&mut harness);
+    assert_eq!(sent(&harness, "type.set_doc"), 1, "CONTROL: a click elsewhere sends the documentation");
+    runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+    *harness.state().host.hold.borrow_mut() = None;
+    harness.state().host.release();
+    steps(&mut harness, 4);
+    assert!(says(&harness, "Step.lct: `Step.lct` changed since that revision"), "the status bar says why");
+    assert_sent_once(&harness, &changed);
+}
+
+/// A type file that does not read for a moment takes no documentation typed away: it is written once the file reads again.
+#[test]
+fn the_documentation_of_a_type_is_written_once_its_file_reads_again() {
+    let mut harness = half_documented();
+    // The other editor saves the text that it reads now, cut, then whole.
+    let whole = text_of(&harness, "/p/Step.lct");
+    saved_elsewhere(&mut harness, &whole.replace(" }", ""));
+    assert!(says(&harness, "This file does not read"), "CONTROL: the form is not shown");
+    saved_elsewhere(&mut harness, &whole);
+    assert_sent_once(&harness, DOCUMENTED);
+}
+
+/// LabCraft closes with the documentation of a type half typed: it is written, once.
+#[test]
+fn the_documentation_of_a_type_is_written_before_the_app_ends() {
+    let mut harness = half_documented();
+    for _ in 0..2 {
+        let State { ide, host, .. } = harness.state_mut();
+        ide.before_exit(host);
+    }
+    assert_sent_once(&harness, DOCUMENTED);
 }
 
 /// The question goes away while another window has the focus, as when the user answers its agent in a terminal: the field waits for
@@ -1279,6 +1663,99 @@ fn a_field_out_of_the_canvas_waits_for_the_focus_of_the_window() {
         (field.end)(&mut harness);
         steps(&mut harness, 4);
         wrong.extend(field.wrong(&harness, &field.typed_over()));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Another window has the focus for a while, as after Alt+Tab, with no question, with one that comes meanwhile, or with one that comes and
+/// goes: the field keeps the text half typed, the window still says that it holds one (architecture 12.5), and nothing is written. Once
+/// the window has the focus again and no question is in front, the field goes on where its selection was, and its key writes it once.
+#[test]
+fn a_field_out_of_the_canvas_goes_on_once_its_window_has_the_focus_again() {
+    let mut wrong = Vec::new();
+    for field in outside() {
+        for asked in [[false, false, false], [false, true, true], [false, true, false]] {
+            let case = format!("a question before, meanwhile and after: {asked:?}");
+            let mut harness = field.with_text();
+            harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+            steps(&mut harness, 2);
+            let (files, lock) = (field.files(&harness), gesture(&harness));
+            another_window_has_the_focus(&mut harness, asked);
+            let (kept, held, sent) = (field.files(&harness) == files, holds_or_shows(&harness, field.typed), sent(&harness, field.command));
+            if !kept || !held || sent != 0 || gesture(&harness) != lock {
+                let now = gesture(&harness);
+                wrong.push(format!("{}, {case}: holds what is typed: {held}, the gesture: {now:?}, sent {sent} times", field.name));
+                continue;
+            }
+            the_window_has_the_focus_again(&mut harness);
+            typed(&mut harness, field.over);
+            (field.end)(&mut harness);
+            steps(&mut harness, 4);
+            wrong.extend(field.wrong(&harness, &field.typed_over()).map(|found| format!("{case}, {found}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Escape once the window has the focus again gives the edit up: nothing is written, and no agent waits any more. Not tried for the
+/// documentation of a type and a size of a block, which Escape writes as a click elsewhere does.
+#[test]
+fn escape_once_the_window_has_the_focus_again_gives_a_field_up() {
+    let mut wrong = Vec::new();
+    for field in outside().into_iter().filter(|field| !matches!(field.command, "type.set_doc" | "block.set_size")) {
+        let mut harness = field.with_text();
+        let files = field.files(&harness);
+        another_window_has_the_focus(&mut harness, [false; 3]);
+        the_window_has_the_focus_again(&mut harness);
+        press(&mut harness, &[Key::Escape]);
+        steps(&mut harness, 4);
+        let (kept, held, sent) = (field.files(&harness) == files, holds(&harness, field.typed), sent(&harness, field.command));
+        if !kept || held || sent != 0 || gesture(&harness).is_some() {
+            wrong.push(format!("{}: holds what was typed: {held}, the gesture: {:?}, sent {sent} times", field.name, gesture(&harness)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An agent writes while another window has the focus: a field left as it was takes the value, says no text typed, and writes nothing on a
+/// click elsewhere once the window has the focus again.
+#[test]
+fn a_field_left_as_it_was_takes_what_an_agent_writes_while_another_window_has_the_focus() {
+    let mut wrong = Vec::new();
+    for (name, command, params, value) in written_by_an_agent() {
+        let field = outside_named(name);
+        let mut harness = (field.open)();
+        let before = field.files(&harness);
+        another_window_has_the_focus(&mut harness, [false; 3]);
+        agent_does(&mut harness, command, &params);
+        let files = field.files(&harness);
+        assert_ne!(files, before, "CONTROL, {name}: the agent wrote");
+        let (held, lock) = (holds_or_shows(&harness, value), gesture(&harness));
+        the_window_has_the_focus_again(&mut harness);
+        click_at(&mut harness, egui::pos2(640.0, 795.0), Modifiers::NONE);
+        steps(&mut harness, 4);
+        let sent = sent(&harness, field.command);
+        if !held || lock.is_some() || field.files(&harness) != files || sent != 0 {
+            wrong.push(format!("{name}: holds `{value}`: {held}, the gesture: {lock:?}, sent {sent} times"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A number that an agent changes while another window has the focus stays selected whole: what is typed next is the whole number.
+#[test]
+fn a_number_that_an_agent_changed_while_another_window_has_the_focus_is_typed_over_whole() {
+    let mut wrong = Vec::new();
+    for (name, command, params, number) in numbers_written_by_an_agent() {
+        let field = outside_named(name);
+        let mut harness = (field.open)();
+        another_window_has_the_focus(&mut harness, [false; 3]);
+        agent_does(&mut harness, command, &params);
+        the_window_has_the_focus_again(&mut harness);
+        typed(&mut harness, number);
+        (field.end)(&mut harness);
+        steps(&mut harness, 4);
+        wrong.extend(field.wrong(&harness, number));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -1638,4 +2115,305 @@ fn a_place_typed_never_goes_to_the_node_that_takes_the_name_of_a_node_renamed() 
     let field = inspector_field(&harness, "Place X");
     all_selected(&mut harness, field.center());
     goes_with_its_field(harness, &[("/p/main.lcf", Some(renamed))], "main", ("nodes", "volts", "a"));
+}
+
+/// The windows of the functions and of the types, each with fields of its own (ide.md 9).
+#[cfg(feature = "native-windows")]
+mod between_windows {
+    use egui::Event;
+
+    use super::super::detached::{CHILDREN, FOCUSED, focus, open_windows, place_in};
+    use super::*;
+
+    /// The input of each window says whether that window has the focus, as eframe gives it.
+    struct Focus;
+
+    impl egui::Plugin for Focus {
+        fn debug_name(&self) -> &'static str {
+            "the focus of each window"
+        }
+
+        fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+            input.focused = input.viewport().focused.unwrap_or(true);
+        }
+    }
+
+    /// `main` in the window of the project, `helper` and the type `Step` each in a window of its own, the node `a` selected in the two
+    /// functions, whose files place it.
+    fn three_windows() -> Harness<'static, State> {
+        // The windows of the case before, on the thread of this test.
+        CHILDREN.take();
+        FOCUSED.take();
+        let mut harness = harness(fake_with(&[("/p/main.lcf", NAMED), ("/p/helper.lcf", &helper()), ("/p/Step.lct", STEP)]));
+        open_windows(&harness.ctx);
+        harness.ctx.add_plugin(Focus);
+        run_in_palette(&mut harness, "view.show_function {\"function\": \"helper\"}");
+        run_in_palette(&mut harness, "view.detach {\"function\": \"helper\"}");
+        for command in ["view.show_file", "view.detach"] {
+            harness.state().host.session.borrow_mut().execute(command, &json!({ "file": "Step.lct" })).unwrap();
+            steps(&mut harness, 4);
+        }
+        select(&mut harness, "main", "nodes", "a");
+        select(&mut harness, "helper", "nodes", "a");
+        harness
+    }
+
+    fn helper() -> String {
+        NAMED.replace("fn main(", "fn helper(")
+    }
+
+    /// The user goes to the window that shows `tab`.
+    fn go_to(harness: &mut Harness<'static, State>, tab: &str) {
+        focus(harness, Some(tab).filter(|tab| *tab != "main"));
+        steps(harness, 4);
+    }
+
+    /// `events` in the window that shows `tab`, one a frame.
+    fn send(harness: &mut Harness<'static, State>, tab: &str, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            if tab == "main" {
+                harness.input_mut().events.push(event);
+            } else {
+                CHILDREN.with_borrow_mut(|children| children.get_mut(tab).unwrap().events.push(event));
+            }
+            steps(harness, 1);
+        }
+        steps(harness, 2);
+    }
+
+    /// A press of `key`, and its release.
+    fn key(key: Key) -> [Event; 2] {
+        [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
+    }
+
+    fn click(pos: egui::Pos2) -> [Event; 3] {
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        [Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// The user is in the documentation of the type, in its window, with `text` typed.
+    fn documenting(text: &str) -> Harness<'static, State> {
+        let mut harness = three_windows();
+        go_to(&mut harness, "Step");
+        send(&mut harness, "Step", click(place_in("Step", "Documentation of Step")));
+        send(&mut harness, "Step", (!text.is_empty()).then(|| Event::Text(text.to_owned())));
+        harness
+    }
+
+    /// The tab of a type in a window of its own closes while the user is in the window of the project: what they typed is written.
+    #[test]
+    fn the_documentation_of_a_type_is_written_when_its_tab_closes_and_the_user_is_in_another_window() {
+        let mut harness = documenting("A step.");
+        go_to(&mut harness, "main");
+        runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        assert_sent_once(&harness, DOCUMENTED);
+    }
+
+    #[test]
+    fn the_documentation_of_a_type_is_written_when_its_tab_closes_and_the_user_is_in_the_field() {
+        let mut harness = documenting("A step.");
+        runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        assert_sent_once(&harness, DOCUMENTED);
+    }
+
+    /// Docked, the tab stays open, in the window of the project.
+    #[test]
+    fn the_documentation_of_a_type_is_written_when_its_window_is_docked() {
+        let mut harness = documenting("A step.");
+        go_to(&mut harness, "main");
+        runs(&mut harness, "view.dock", &json!({ "file": "Step.lct" }));
+        assert_sent_once(&harness, DOCUMENTED);
+    }
+
+    /// An agent writes another documentation, and the tab goes to a window of its own: that documentation stays, and the new window says that
+    /// the one typed is not written.
+    #[test]
+    fn a_documentation_written_meanwhile_stays_when_the_tab_of_its_type_goes_to_another_window() {
+        // The windows of the case before, on the thread of this test.
+        CHILDREN.take();
+        FOCUSED.take();
+        let mut harness = half_documented();
+        open_windows(&harness.ctx);
+        agent_does(&mut harness, "type.set_doc", &json!({ "file": "Step.lct", "doc": "Another step." }));
+        runs(&mut harness, "view.detach", &json!({ "file": "Step.lct" }));
+        assert_sent_once(&harness, OTHER);
+        // Panics when the window has no such text.
+        place_in("Step", OVERTAKEN);
+    }
+
+    #[test]
+    fn a_tab_of_a_type_closed_with_nothing_typed_writes_nothing() {
+        let mut harness = documenting("");
+        go_to(&mut harness, "main");
+        runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        assert_eq!(text_of(&harness, "/p/Step.lct"), STEP);
+        assert_eq!(sent(&harness, "type.set_doc"), 0);
+    }
+
+    /// The tab closes with its file: the documentation typed is sent and refused, so that it is in the journal. It brings no file back, and the
+    /// window of the project says that it is not written.
+    #[test]
+    fn the_documentation_of_a_type_deleted_is_not_written() {
+        let mut harness = documenting("A step.");
+        agent_does(&mut harness, "file.delete", &json!({ "path": "Step.lct" }));
+        assert!(!harness.state().host.snapshot().view.has_type_tab("Step.lct"), "CONTROL: the tab closes");
+        assert_eq!(file(&harness, "/p/Step.lct"), None);
+        assert_eq!(sent(&harness, "type.set_doc"), 1);
+        assert!(says(&harness, NOT_WRITTEN), "the status bar says it");
+    }
+
+    /// The user clicks in the view `Text` of the type, in its window, presses each of `keys`, and types `text`.
+    fn type_in_text(harness: &mut Harness<'static, State>, keys: &[(Key, Modifiers)], text: &str) {
+        send(harness, "Step", click(place_in("Step", "Text of Step.lct")));
+        for &(key, modifiers) in keys {
+            send(harness, "Step", [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
+        }
+        send(harness, "Step", [Event::Text(text.to_owned())]);
+        steps(harness, 4);
+    }
+
+    /// The keys that go after the last field of the type, before its ` }`.
+    const AFTER_THE_FIELDS: [(Key, Modifiers); 4] =
+        [(Key::End, Modifiers::COMMAND), (Key::ArrowLeft, Modifiers::NONE), (Key::ArrowLeft, Modifiers::NONE), (Key::ArrowLeft, Modifiers::NONE)];
+
+    fn view_shown(harness: &mut Harness<'static, State>, view: &str) {
+        runs(harness, "view.set_view", &json!({ "file": "Step.lct", "view": view }));
+    }
+
+    /// `A step.` is half typed in the documentation when the tab shows its view `Text`. The user types there half a field, which does not
+    /// read, so that it is not written, and the form is shown again, read only.
+    fn documented_under_text() -> Harness<'static, State> {
+        let mut harness = documenting("A step.");
+        go_to(&mut harness, "main");
+        let before = sent(&harness, "type.set_doc");
+        view_shown(&mut harness, "text");
+        go_to(&mut harness, "Step");
+        type_in_text(&mut harness, &AFTER_THE_FIELDS, ", top:");
+        view_shown(&mut harness, "type");
+        // CONTROL: panics when the form does not say that it is read only.
+        place_in("Step", "Text holds changes not written yet: read only until they are");
+        assert_eq!(sent(&harness, "type.set_doc"), before, "CONTROL: nothing is sent while the form is read only");
+        harness
+    }
+
+    /// The text of `Text` is completed, and written: the form is shown, and the documentation is written beside the new field.
+    #[test]
+    fn the_documentation_of_a_type_is_written_once_the_changes_of_its_text_are() {
+        let mut harness = documented_under_text();
+        view_shown(&mut harness, "text");
+        type_in_text(&mut harness, &AFTER_THE_FIELDS, " f64");
+        view_shown(&mut harness, "type");
+        assert_sent_once(&harness, "labcraft 1\n\n/// A step.\ntype Step = struct { low: f64, high: f64, top: f64 }\n");
+    }
+
+    /// The user writes another documentation in `Text`: it stays, and the status bar of the window says that the one typed is not written.
+    #[test]
+    fn a_documentation_written_in_the_text_of_its_type_stays_once_the_form_is_shown() {
+        let mut harness = documented_under_text();
+        view_shown(&mut harness, "text");
+        type_in_text(&mut harness, &[(Key::A, Modifiers::COMMAND)], OTHER);
+        view_shown(&mut harness, "type");
+        assert_sent_once(&harness, OTHER);
+        // Panics when the window has no such text.
+        place_in("Step", OVERTAKEN);
+    }
+
+    /// The tab closes while `Text` holds half a field: the documentation is written, and what was typed in `Text` is in the recovery folder.
+    #[test]
+    fn the_documentation_of_a_type_is_written_when_its_tab_closes_over_changes_of_its_text() {
+        let mut harness = documented_under_text();
+        runs(&mut harness, "view.close_function", &json!({ "file": "Step.lct" }));
+        assert_sent_once(&harness, DOCUMENTED);
+        let kept = file(&harness, "/p/.labcraft/recovery/Step.lct");
+        assert!(kept.as_ref().is_some_and(|text| text.ends_with("high: f64, top: }\n")), "the text typed in `Text` is kept: {kept:?}");
+    }
+
+    /// A field in the window of `tab`, and the window of `other`, where the user goes with its text half typed.
+    struct Between {
+        tab: &'static str,
+        other: &'static str,
+        /// The name of the field for a reader of the screen.
+        label: &'static str,
+        /// What is typed before, whether the cursor then goes before the last letter of it, and what is typed after.
+        half: &'static str,
+        cursor_back: bool,
+        rest: &'static str,
+        command: &'static str,
+        /// The file that the field writes, what it holds, and what is there once the field is written.
+        file: &'static str,
+        written: (&'static str, &'static str),
+    }
+
+    /// A text half typed in one window while the user goes to another and back: the text stays in its own field, its cursor where it was,
+    /// nothing is written meanwhile, and leaving the field writes it once, in its own file.
+    #[test]
+    fn a_text_half_typed_stays_in_its_window_while_the_user_goes_to_another() {
+        let place = |tab, other, file| Between {
+            tab,
+            other,
+            label: "Place X",
+            half: "1",
+            cursor_back: true,
+            rest: "5",
+            command: "node.place",
+            file,
+            // 200, then `1` at its end, and `5` before that.
+            written: ("a at (200,", "a at (20051,"),
+        };
+        let fields = [
+            place("main", "helper", "/p/main.lcf"),
+            place("helper", "main", "/p/helper.lcf"),
+            place("helper", "Step", "/p/helper.lcf"),
+            Between {
+                tab: "Step",
+                other: "main",
+                label: "Documentation of Step",
+                half: "A st",
+                cursor_back: false,
+                rest: "ep.",
+                command: "type.set_doc",
+                file: "/p/Step.lct",
+                written: ("type Step", "/// A step.\ntype Step"),
+            },
+        ];
+        let files = |harness: &Harness<'_, State>| ["/p/main.lcf", "/p/helper.lcf", "/p/Step.lct"].map(|path| (path, text_of(harness, path)));
+        let mut wrong = Vec::new();
+        for Between { tab, other, label, half, cursor_back, rest, command, file, written } in fields {
+            let case = format!("{label} in the window of {tab}, the user in that of {other}");
+            let mut harness = three_windows();
+            go_to(&mut harness, tab);
+            let pos = if tab == "main" { inspector_field(&harness, label).center() } else { place_in(tab, label) };
+            assert!(pos.y < 560.0, "CONTROL, {case}: the field is on the screen, at {pos:?}");
+            send(&mut harness, tab, click(pos));
+            send(&mut harness, tab, key(Key::End));
+            send(&mut harness, tab, [Event::Text(half.to_owned())]);
+            if cursor_back {
+                send(&mut harness, tab, key(Key::ArrowLeft));
+            }
+            let (before, lock) = (files(&harness), gesture(&harness));
+            assert_eq!(lock.is_some(), command == "node.place", "CONTROL, {case}: a text is typed, which holds an agent but in a type");
+            assert_eq!(holds(&harness, "2001"), tab == "main", "CONTROL, {case}: the window of the project holds its own text alone");
+            go_to(&mut harness, other);
+            if files(&harness) != before || sent(&harness, command) != 0 || gesture(&harness) != lock || holds(&harness, "2001") != (tab == "main") {
+                let times = sent(&harness, command);
+                wrong.push(format!("{case}: sent {times} times meanwhile, the gesture: {:?}", gesture(&harness)));
+                continue;
+            }
+            go_to(&mut harness, tab);
+            send(&mut harness, tab, [Event::Text(rest.to_owned())]);
+            if command == "type.set_doc" {
+                // Enter is a line of this text: a click above the field writes it.
+                send(&mut harness, tab, click(pos - egui::vec2(0.0, 22.0)));
+            } else {
+                send(&mut harness, tab, key(Key::Enter));
+            }
+            steps(&mut harness, 4);
+            let expected = before.map(|(path, text)| (path, if path == file { text.replace(written.0, written.1) } else { text }));
+            let (found, times) = (files(&harness), sent(&harness, command));
+            if found != expected || times != 1 {
+                wrong.push(format!("{case}: sent {times} times, expected {expected:?}, found {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

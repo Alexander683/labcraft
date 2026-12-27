@@ -1271,6 +1271,12 @@ impl Ide {
         window_of(view, self.working())
     }
 
+    /// Before the app ends, once no frame comes any more: the documentation typed in a view `Type` is written, as when its tab closes.
+    /// Waits for the session to read its file, which a thread of the web cannot do.
+    pub fn before_exit(&mut self, host: &dyn Host) {
+        self.type_views.values_mut().for_each(|form| form.finish(host));
+    }
+
     /// Before each frame, from eframe's `raw_input_hook` (the desktop app, the web page, and the tests between frames):
     /// the commands the Craft runtime fired since the frame before (an entry of a menu, a row of the menu of a panel)
     /// are asked for, to run with the keys of the next frame; the runtime gets the window's commands and their states,
@@ -1465,7 +1471,7 @@ impl Ide {
         self.messages.follow_input(ui.ctx(), None);
         if let Some(host) = host {
             self.take_replies(host, &view);
-            self.follow_type_views(&view, ui.ctx());
+            self.follow_type_views(host, &view, ui.ctx());
             self.follow_save(&view);
             self.follow_texts(host, &view, ui.ctx());
             self.take_clips(ui.ctx(), host, &view);
@@ -1933,29 +1939,31 @@ impl Ide {
         }
     }
 
-    /// The views `Type`: the answers that came, what they say in the status bar; those of a tab closed go.
-    fn follow_type_views(&mut self, view: &Published, ctx: &egui::Context) {
+    /// The views `Type`: the answers that came, and what they say in the status bar. The view of a closed tab goes once the
+    /// documentation typed in it is written or refused, and the window of the project says a refusal, since the tab has no window.
+    fn follow_type_views(&mut self, host: &dyn Host, view: &Published, ctx: &egui::Context) {
         let mut waiting = false;
         let mut refused = false;
-        self.type_views.retain(|file, form| {
-            let kept = view.has_type_tab(file);
-            // The answer of a tab closed is not read: it may be a refusal.
-            refused |= !kept && form.writing();
-            kept
-        });
         for (file, form) in &mut self.type_views {
-            for said in form.follow() {
-                let window = Some(Opened::Type(file.clone()));
+            let open = view.has_type_tab(file);
+            if !open {
+                refused |= form.drop_name();
+                form.leave_doc(host);
+            }
+            let window = open.then(|| Opened::Type(file.clone()));
+            for said in form.follow(host) {
                 match said {
-                    Ok(tip) => self.messages.say_in(window, Kind::Tip, tip),
+                    Ok(tip) => self.messages.say_in(window.clone(), Kind::Tip, tip),
                     Err(why) => {
-                        self.messages.say_in(window, Kind::Refusal, why);
+                        let why = if open { why } else { format!("{file}: {why}") };
+                        self.messages.say_in(window.clone(), Kind::Refusal, why);
                         refused = true;
                     }
                 }
             }
             waiting |= form.waiting();
         }
+        self.type_views.retain(|file, form| view.has_type_tab(file) || form.writing());
         if refused {
             self.drop_save();
         }

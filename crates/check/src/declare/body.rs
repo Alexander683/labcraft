@@ -973,7 +973,9 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             "an indicator, which the function writes".to_owned()
         } else if self.outputs.contains_key(&source.first) {
             "the element of an output, which the function writes".to_owned()
-        } else if self.values.get(&source.first).is_some_and(|value| value.body == SIGNATURE_BODY) {
+        } else if !self.live.contains_key(&source.first) {
+            // Outputs are out above, so an item that `live` does not hold has the name of an input.
+            // A body changes `values`, not `live` (R-3).
             "the element of an input, read once as the call starts".to_owned()
         } else {
             return;

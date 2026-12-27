@@ -9,6 +9,7 @@ use labcraft_types::{Diagnostic, Limits};
 
 use super::{FILE, Table, delete, refused, text};
 use crate::model::Edit;
+use crate::scope::{self, Sight};
 use crate::{EditError, Edited, Files, Judge, Lookup, Op, Point, StructureKind, TypeKind, ValueType, VariantShape, Within, apply};
 
 /// The judge of the table, with the types of some values by their name.
@@ -1800,6 +1801,59 @@ fn a_node_that_goes_takes_only_the_entry_that_names_its_input() {
     assert_eq!(edited.texts.get(FILE), Some(&text(&called)));
 }
 
+/// Spec 11: `wire k -> y.1` ends at the array of the arm, which reads the value at place 1, and `wire m -> y.0` at the array of the output, which
+/// reads it at place 0. The array of the arm surrounded or extracted, the first wire crosses the edge and its route goes (commands.md 9.6 and
+/// 9.8), and that of the second stays.
+#[test]
+fn an_array_that_goes_takes_the_entry_of_its_own_element() {
+    let judge = Drawn(typed(&[("k", TypeKind::Other), ("y", TypeKind::Other)]));
+    let before = "use core\n\nfn f(x: f64, c: bool) -> (y: [f64], z: f64) {\n    m = core.abs(x)\n    n = match c {\n        true => {\n            k = m\n            y = [1.0, k]\n            yield 1.0\n        }\n        false => yield 2.0\n    }\n    y = [m, 2.0]\n    z = n\n}\n\nlayout {\n    wire k -> y.1 via (16, 16)\n    wire m -> y.0 via (200, 40)\n}\n";
+    let surrounded =
+        run_with(&judge, before, with_selector(surround(StructureKind::Match, &["@10"]), "?")).unwrap_or_else(|error| panic!("{error:?}"));
+    for edited in [surrounded, extracted(&judge, before, &["@10"], "take", "take.lcf")] {
+        let after = edited.texts.get(FILE).map(String::as_str).unwrap_or_default();
+        let routes: Vec<&str> = after.lines().filter(|line| line.starts_with("    wire ")).collect();
+        assert_eq!(routes, ["    wire m -> y.0 via (200, 40)"], "{after}");
+    }
+}
+
+/// Commands.md 9.6 and spec 11: `wire y -> y` goes from the node `y` to the output that it gives, and `wire m -> y` beside `y = m` to that output
+/// too. The line that gives the output surrounded, that wire crosses the edge, and the route goes. The route between `m` and an array, a node
+/// in the structure (spec 5.1), stays with both, and names the array by its name there.
+#[test]
+fn the_route_to_an_output_goes_when_the_line_that_gives_it_is_surrounded() {
+    let program = |y: &str, lines: &str, entries: &str| {
+        let layout = if entries.is_empty() { String::new() } else { format!("\nlayout {{\n{entries}}}\n") };
+        format!("use core\n\nfn f(x: f64) -> (y: {y}) {{\n    m = core.add(x, 1)\n{lines}}}\n{layout}")
+    };
+    gives_with(
+        &typed(&[]),
+        &program("f64", "    y = core.abs(m)\n", "    wire m -> y via (120, 40)\n    wire y -> y via (300, 40)\n"),
+        with_selector(surround(StructureKind::Match, &["y"]), "?"),
+        &program("f64", "    y = match ? {\n        _ => {\n            abs = core.abs(m)\n            yield abs\n        }\n    }\n", ""),
+    );
+    for (y, line, entry, nodes, kept) in [
+        ("f64", "    y = m\n", "    wire m -> y via (120, 40)\n", &["m", "y"][..], 0),
+        ("f64", "    y = m\n", "    wire m -> y via (120, 40)\n", &["y"], 0),
+        // A node of a loop has the name of the output.
+        (
+            "f64",
+            "    n = for i in [1.0] {\n        y = core.abs(i)\n        collect y\n    }\n    y = m\n",
+            "    wire m -> y via (120, 40)\n",
+            &["@11"],
+            0,
+        ),
+        ("[f64]", "    y = [m, 1.0]\n", "    wire m -> y.0 via (120, 40)\n", &["m", "y"], 1),
+    ] {
+        let edited = run_with(&typed(&[]), &program(y, line, entry), with_selector(surround(StructureKind::Match, nodes), "?"));
+        let edited = edited.unwrap_or_else(|error| panic!("{error:?}"));
+        let after = edited.texts.get(FILE).map(String::as_str).unwrap_or_default();
+        let routes: Vec<&str> = after.lines().filter(|line| line.starts_with("    wire ")).collect();
+        let is_right = |route: &&str| route.starts_with("    wire m -> ") && route.ends_with(".0 via (120, 40)") && !route.contains("-> y.0");
+        assert!(routes.len() == kept && routes.iter().all(is_right), "{after}");
+    }
+}
+
 /// The judge of the table, which records each callee that it is asked about.
 struct Asked(RefCell<Vec<String>>);
 
@@ -2750,6 +2804,32 @@ fn the_values_of_a_function_leave_out_its_element_parameters() {
     let values = crate::scope::values(edit.body_function().unwrap());
     let names: Vec<&str> = values.iter().map(|value| edit.text(value.name)).collect();
     assert!(names.contains(&"n") && names.contains(&"x") && !names.contains(&"stop"), "{names:?}");
+}
+
+/// Spec R-3: the input `k` is read by `r1` and `r4` alone. A line hides it from `r2`, and from `r3` in a body inside that one; a clause hides it
+/// from `r5`, a carry from `r6` and a pattern from `r7`. [`Sight`] says of each value what `sees` does, whichever body is asked about first.
+#[test]
+fn a_value_is_seen_up_to_the_bodies_that_hide_it() {
+    let source = text(
+        "use core\n\nfn f(k: f64, xs: [f64], c: bool, e: error) -> () {\n    r1 = core.abs(k)\n    a = match c {\n        true => {\n            k = core.abs(1.0)\n            r2 = core.abs(k)\n            b = match c {\n                true => {\n                    r3 = core.abs(k)\n                    yield r3\n                }\n                false => yield r2\n            }\n            yield b\n        }\n        false => {\n            r4 = core.abs(k)\n            yield r4\n        }\n    }\n    d = for k in xs {\n        r5 = core.abs(k)\n        collect r5\n    }\n    g = loop carry k = k {\n        r6 = core.abs(k)\n        next k = r6\n        until true\n    }\n    h = handle e {\n        ok => yield none\n        _(k) => {\n            r7 = core.abs(1.0)\n            yield k\n        }\n    }\n}\n",
+    );
+    let edit = Edit::read(FILE, &source, &Limits::default()).unwrap();
+    let function = edit.body_function().unwrap();
+    let (values, all) = (scope::values(function), scope::all(function));
+    for value in &values {
+        let (first, last) = (Sight::of(function, value), Sight::of(function, value));
+        for loc in all.iter().rev() {
+            last.sees(&loc.body);
+        }
+        for loc in &all {
+            let seen = scope::sees(function, value, &loc.body);
+            assert_eq!((first.sees(&loc.body), last.sees(&loc.body)), (seen, seen), "{value:?} at {loc:?}");
+        }
+    }
+    let input = Sight::of(function, &values[0]);
+    let seen = all.iter().filter(|loc| input.sees(&loc.body)).filter_map(|loc| scope::statement(function, loc).and_then(scope::line_name));
+    let readers: Vec<&str> = seen.map(|name| edit.text(name)).filter(|name| name.starts_with('r')).collect();
+    assert_eq!(readers, ["r1", "r4"]);
 }
 
 /// A judge that types a value by the text of its line: `time.wait` gives an `error`, anything else a float. Its lines are

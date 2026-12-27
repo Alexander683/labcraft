@@ -989,6 +989,13 @@ fn commands_that_label(line: u32, name: &str) -> [(&'static str, Value); 4] {
 /// The lines of a function up to the `match` that gives its output.
 const ONE_MATCH: &str = "use core\n\nfn f(x: f64, c: bool) -> (y: f64) {\n    y = match c {";
 
+/// What [`with_two_arms`] takes, but for the first arm, beside an output `y` whose array reads `m` at place 0.
+const ARRAY_OF_AN_OUTPUT: (&str, &str, &str) = (
+    "use core\n\nfn f(x: f64, c: bool) -> (y: [f64], z: f64) {\n    m = core.abs(x)\n    n = match c {",
+    "v = core.neg(x); yield v",
+    "    y = [m, 2.0]\n    z = n\n",
+);
+
 /// Spec 11: a `wire` entry designates the one wire that matches it, whichever of the nodes of the name that wire ends at. A label given
 /// to a node takes the entries of the wires of that node and no others, whichever command gives the label, and a clean file stays clean.
 /// Each row gives a function where several lines have one name, the entries before, and the entries after a label on the node of each line.
@@ -1186,6 +1193,39 @@ fn a_label_takes_the_routes_of_the_wires_of_its_node_alone() {
             ),
             &["m -> y"],
             &[(10, &["m -> y"]), (14, &["m -> y"])],
+        ),
+        (
+            "an array of an output that reads the value at another place, by its other name",
+            "y",
+            with_two_arms(ARRAY_OF_AN_OUTPUT.0, "k = m; y = [1.0, k]; yield 1.0", ARRAY_OF_AN_OUTPUT.1, ARRAY_OF_AN_OUTPUT.2),
+            &["k -> y.1"],
+            &[(10, &["k -> #y.1"])],
+        ),
+        (
+            "an array of an output that reads the value at one of two places, by its other name",
+            "y",
+            with_two_arms(ARRAY_OF_AN_OUTPUT.0, "k = m; y = [1.0, k]; yield 1.0", ARRAY_OF_AN_OUTPUT.1, ARRAY_OF_AN_OUTPUT.2),
+            &["k -> y.0", "k -> y.1"],
+            &[(10, &["k -> y.0", "k -> #y.1"])],
+        ),
+        (
+            "an array of an output that reads the value at another place, by the same name",
+            "y",
+            with_two_arms(ARRAY_OF_AN_OUTPUT.0, "y = [1.0, m]; yield 1.0", ARRAY_OF_AN_OUTPUT.1, ARRAY_OF_AN_OUTPUT.2),
+            &["m -> y.0", "m -> y.1"],
+            &[(9, &["m -> y.0", "m -> #y.1"])],
+        ),
+        (
+            "an array of an output that holds the value in an array, at another place",
+            "y",
+            with_two_arms(
+                "use core\n\nfn f(x: f64, c: bool) -> (y: [[f64]], z: f64) {\n    m = core.abs(x)\n    n = match c {",
+                "y = [[1.0], [2.0, m]]; yield 1.0",
+                ARRAY_OF_AN_OUTPUT.1,
+                "    y = [[1.0, m], [2.0]]\n    z = n\n",
+            ),
+            &["m -> y.0", "m -> y.1"],
+            &[(9, &["m -> y.0", "m -> #y.1"])],
         ),
     ] {
         for (line, after) in labels {
@@ -4512,6 +4552,293 @@ fn a_function_made_of_nodes_drops_the_size_of_an_array_that_a_wire_reaches() {
     ok(&mut session, "function.extract", json!({ "file": "h.lcf", "nodes": ["k", "n"], "name": "mid" }));
     let made = text(&memory, "/p/mid.lcf");
     assert!(made.contains("[one, 2.0]") && made.contains("node k at (") && !made.contains("size"), "{made}");
+}
+
+/// A name that is both an input and an output reads the input (spec R-2), so a copy of the node that reads `v` and of the line that binds
+/// the output `v` reads a value from outside: that input "is left out, or gets a hole", and the route of its wire stays behind (commands.md
+/// 6.7, 9.1). The text of a copy has no input, so a `v` left there would read the line.
+#[test]
+fn a_copy_takes_out_the_input_that_has_the_name_of_an_output_copied_too() {
+    let mut wrong = Vec::new();
+    for (reads, taken_out) in [("core.neg(v)", "core.neg()"), ("core.mul(v, 2.0)", "core.mul(?, 2.0)")] {
+        let lines = |a: &str| format!("    a = {a}\n    b = core.abs(1.0)\n    v = core.add(b, 1)\n}}\n");
+        let (mut session, memory) = session();
+        let layout = "\nlayout {\n    wire v -> a via (8, 8)\n}\n";
+        memory.put("/p/h.lcf", format!("labcraft 1\n\nuse core\n\nfn h(v: f64) -> (v: f64) {{\n{}{layout}", lines(reads)));
+        let report = ok(&mut session, "library.check", json!({}));
+        assert_eq!(report["summary"]["errors"], 0, "{reads}: {report}");
+        let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": ["a", "b", "v"] }));
+        let copied = result["text"].as_str().unwrap_or_default();
+        let expected = format!("labcraft 1\n\nuse core\n\nfn clipboard() -> () {{\n{}", lines(taken_out));
+        if !copied.starts_with(&expected) || copied.contains("    wire ") {
+            wrong.push(format!("=== {reads}\n{copied}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The inputs of a new function are "in the order of the text where the nodes first read" them (commands.md 9.8): what a `yield` gives after
+/// the lines of its arm, and the lines of a structure before those after it. Each row gives the inputs in the order in which its lines, read
+/// from the top and from the left, name them first.
+#[test]
+fn the_inputs_of_a_function_made_of_nodes_are_in_the_order_of_the_text() {
+    let yielded = "    y, z = match ok {\n        true => {\n            a = core.abs(x)\n            yield (a, k)\n        }\n        false => yield (0.0, 0.0)\n    }\n";
+    let after = "    y = match ok {\n        true => {\n            a = core.abs(x)\n            yield a\n        }\n        false => yield 0.0\n    }\n    z = core.neg(k)\n";
+    let in_an_arm = "    y, z = match ok {\n        true => {\n            a = match ok {\n                true => {\n                    b = core.abs(x)\n                    yield b\n                }\n                false => yield w\n            }\n            c = core.add(a, k)\n            yield (a, c)\n        }\n        false => yield (0.0, 0.0)\n    }\n";
+    let by_an_earlier_yield = "    y, z = match ok {\n        true => {\n            a = core.abs(x)\n            yield (a, w)\n        }\n        false => {\n            b = core.neg(k)\n            yield (b, x)\n        }\n    }\n";
+    let waits_first = "    y = core.add(after: k, a: x, b: 1.0)\n    z = core.neg(w)\n";
+    let on_a_notifier = "    y, z = events {\n        q(got) => {\n            a = core.add(got, x)\n            yield (a, k)\n        }\n    }\n";
+    let on_a_timeout = "    y, z = events {\n        q(got) => yield (got, 0.0)\n        timeout d => {\n            a = core.abs(x)\n            yield (a, k)\n        }\n    }\n";
+    let mut wrong = Vec::new();
+    for (case, lines, nodes, inputs) in [
+        ("read by a `yield`", yielded, &["y"][..], &["ok", "x", "k"][..]),
+        ("read after the structure", after, &["y", "z"], &["ok", "x", "k"]),
+        ("read after a structure in an arm", in_an_arm, &["y"], &["ok", "x", "w", "k"]),
+        ("read first by the `yield` of an earlier arm", by_an_earlier_yield, &["y"], &["ok", "x", "w", "k"]),
+        ("read first by an `after:`", waits_first, &["y", "z"], &["k", "x", "w"]),
+        ("the notifier of an arm", on_a_notifier, &["y"], &["q", "x", "k"]),
+        ("the duration of a `timeout`", on_a_timeout, &["y"], &["q", "d", "x", "k"]),
+    ] {
+        let (mut session, memory) = session();
+        let head = "fn h(d: duration, k: f64, ok: bool, q: notifier<f64>, w: f64, x: f64) -> (y: f64, z: f64) {";
+        memory.put("/p/h.lcf", format!("labcraft 1\n\nuse core\n\n{head}\n{lines}}}\n"));
+        let report = ok(&mut session, "library.check", json!({}));
+        assert_eq!(report["summary"]["errors"], 0, "{case}: {report}");
+        ok(&mut session, "function.extract", json!({ "file": "h.lcf", "nodes": nodes, "name": "made" }));
+        let (caller, made) = (text(&memory, "/p/h.lcf"), text(&memory, "/p/made.lcf"));
+        let type_of = |name: &str| match name {
+            "d" => "duration",
+            "ok" => "bool",
+            "q" => "notifier<f64>",
+            _ => "f64",
+        };
+        let typed: Vec<String> = inputs.iter().map(|name| format!("{name}: {}", type_of(name))).collect();
+        let call = format!("    y, z = made({})\n", inputs.join(", "));
+        if !caller.contains(&call) || !made.contains(&format!("fn made({}) -> (y: f64, z: f64) {{\n", typed.join(", "))) {
+            wrong.push(format!("=== {case}\n{caller}\n{made}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A copy takes out what it reads from outside one value after the other, and leaves out an argument that has none after it (commands.md 9.1).
+/// Of `core.add(x, k)`, it takes out `k` first, which the `yield` gives, so both arguments are left out. The order of the inputs of a new
+/// function (9.8) says nothing of a copy.
+#[test]
+fn a_copy_leaves_out_each_argument_that_a_yield_reads_too() {
+    let (mut session, memory) = session();
+    let lines = |ok: &str, a: &str, k: &str| {
+        format!(
+            "    y, z = match {ok} {{\n        true => {{\n            a = {a}\n            yield (a, {k})\n        }}\n        false => yield (0.0, 0.0)\n    }}\n"
+        )
+    };
+    let before = lines("ok", "core.add(x, k)", "k");
+    memory.put("/p/h.lcf", format!("labcraft 1\n\nuse core\n\nfn h(k: f64, ok: bool, x: f64) -> (y: f64, z: f64) {{\n{before}}}\n"));
+    let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": ["y"] }));
+    let copied = result["text"].as_str().unwrap_or_default();
+    let expected = format!("labcraft 1\n\nuse core\n\nfn clipboard() -> () {{\n{}}}\n", lines("?", "core.add()", "?"));
+    assert!(copied.starts_with(&expected), "{copied}");
+}
+
+/// Spec 5.1 and R-4: a line that gives an output a constant or an array makes no node, it is a terminal. So where a named constant or an
+/// array leaves the nodes, it has no `node` entry in the new function ("each node gets an entry", commands.md 9.8), and `check` finds
+/// nothing in the two files. The route of a wire that goes to such an array stays, and so does the entry of an array in an arm (R-3).
+#[test]
+fn a_constant_that_leaves_a_function_made_of_nodes_has_no_entry_there() {
+    let number = "    k = 2.0\n    y = core.add(x, k)\n";
+    let structure = "    #m: k, n = match ok {\n        true => {\n            k = [x, 2.0]\n            yield (k, 1.0)\n        }\n        false => yield ([1.0], x)\n    }\n";
+    let in_an_arm = format!("{structure}    s = array.sum(k)\n    y = core.add(n, s)\n");
+    let made_of_the_arm = format!("(ok: bool, x: f64) -> (k: [f64], n: f64) {{\n{structure}}}\n");
+    let mut wrong = Vec::new();
+    for (case, uses, body, layout, nodes, made, entries) in [
+        ("a number", "use core", number, "", json!(["k"]), "() -> (k: f64) {\n    k = 2.0\n}\n", &[][..]),
+        ("a number that has an entry", "use core", number, "    node k at (40, 80)\n", json!(["k"]), "() -> (k: f64) {\n    k = 2.0\n}\n", &[]),
+        (
+            "an array of constants",
+            "use array",
+            "    k = [1.0, 2.0]\n    y = array.sum(k)\n",
+            "",
+            json!(["k"]),
+            "() -> (k: [f64]) {\n    k = [1.0, 2.0]\n}\n",
+            &[],
+        ),
+        (
+            "an array that a wire reaches",
+            "use array",
+            "    k = [x, 2.0]\n    y = array.sum(k)\n",
+            "",
+            json!(["k"]),
+            "(x: f64) -> (k: [f64]) {\n    k = [x, 2.0]\n}\n",
+            &[],
+        ),
+        (
+            "an array beside the node that it reads, whose wire has a route",
+            "use array\nuse core",
+            "    m = core.abs(x)\n    k = [m, 2.0]\n    y = array.sum(k)\n",
+            "    wire m -> k via (120, 96)\n",
+            json!(["k", "m"]),
+            "(x: f64) -> (k: [f64]) {\n    m = core.abs(x)\n    k = [m, 2.0]\n}\n",
+            &["node m", "wire m -> k"],
+        ),
+        (
+            "a number beside a node, which has its entry",
+            "use core",
+            "    k = 2.0\n    m = core.add(x, k)\n    y = core.mul(m, k)\n",
+            "",
+            json!(["k", "m"]),
+            "(x: f64) -> (k: f64, m: f64) {\n    k = 2.0\n    m = core.add(x, k)\n}\n",
+            &["node m"],
+        ),
+        (
+            "an array of an arm, a node there under the name of an output",
+            "use array\nuse core",
+            in_an_arm.as_str(),
+            "    node #m at (40, 80)\n",
+            json!(["#m"]),
+            made_of_the_arm.as_str(),
+            &["node #m", "node k"],
+        ),
+    ] {
+        let (mut session, memory) = session();
+        let said = |session: &mut Session, file: &str| -> Vec<String> {
+            let report = ok(session, "library.check", json!({}));
+            let found = report["diagnostics"].as_array().into_iter().flatten().filter(|found| found["file"] == file);
+            found.map(|found| format!("{}: {}", found["code"], found["message"])).collect()
+        };
+        let layout = if layout.is_empty() { String::new() } else { format!("\nlayout {{\n{layout}}}\n") };
+        memory.put("/p/h.lcf", format!("labcraft 1\n\n{uses}\n\nfn h(x: f64, ok: bool) -> (y: f64) {{\n{body}}}\n{layout}"));
+        let before = said(&mut session, "h.lcf");
+        ok(&mut session, "function.extract", json!({ "file": "h.lcf", "nodes": nodes, "name": "made" }));
+        let after = [said(&mut session, "h.lcf"), said(&mut session, "made.lcf")];
+        let written = text(&memory, "/p/made.lcf");
+        let (function, layout) = written.split_once("\nlayout {\n").unwrap_or((&written, ""));
+        let entry =
+            |line: &str| line.trim_start().split_once(" at (").or_else(|| line.trim_start().split_once(" via (")).map(|(entry, _)| entry.to_owned());
+        let found: Vec<String> = layout.lines().filter_map(entry).collect();
+        if !before.is_empty() || !after.iter().all(Vec::is_empty) || !function.ends_with(&format!("fn made{made}")) || found != entries {
+            wrong.push(format!("{case}: before {before:?}, after {after:?}\n{written}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec 11: `wire e -> e` ends at the output `e`, to which the second output of `array.get` goes, though a node of an arm is named `e` too,
+/// or one in each arm: "A name that is both a node and an output designates the one that the value goes to". It is no entry of that node, so a
+/// command given the node, or the `match` that holds it, leaves the entry in the file and takes it nowhere else (commands.md 6.7, 9.6, 9.8).
+#[test]
+fn the_route_to_an_output_stays_when_a_command_takes_a_node_of_its_name() {
+    let of_v = "        false => yield v\n";
+    let of_its_name = "        false => {\n            e = core.neg(v)\n            yield e\n        }\n";
+    let mut wrong = Vec::new();
+    for (second_name, route, arm) in
+        [("", "e -> e", of_v), ("    w = e\n", "w -> e", of_v), ("", "e -> e", of_its_name), ("    w = e\n", "w -> e", of_its_name)]
+    {
+        // The line of the node `e` in the first arm.
+        let node = if second_name.is_empty() { "@10" } else { "@11" };
+        for (id, params) in [
+            ("function.extract", json!({ "file": "h.lcf", "nodes": [node], "name": "made" })),
+            ("function.extract", json!({ "file": "h.lcf", "nodes": ["y"], "name": "made" })),
+            ("fragment.copy", json!({ "file": "h.lcf", "nodes": [node] })),
+            ("structure.surround", json!({ "file": "h.lcf", "nodes": [node], "kind": "match", "selector": "c" })),
+            ("layout.arrange", json!({ "file": "h.lcf", "nodes": [node] })),
+        ] {
+            let (mut session, memory) = session();
+            let said = |session: &mut Session, file: &str| -> Vec<String> {
+                let report = ok(session, "library.check", json!({}));
+                let found = report["diagnostics"].as_array().into_iter().flatten().filter(|found| found["file"] == file);
+                found.map(|found| format!("{}: {}", found["code"], found["message"])).collect()
+            };
+            memory.put(
+                "/p/h.lcf",
+                format!(
+                    "labcraft 1\n\nuse array\nuse core\n\nfn h(xs: [f64], c: bool) -> (y: f64, e: error) {{\n    v, e = array.get(xs, 0)\n\
+                     {second_name}    y = match c {{\n        true => {{\n            e = core.abs(v)\n            yield e\n        }}\n\
+                     {arm}    }}\n}}\n\nlayout {{\n    wire {route} via (304, 416)\n}}\n"
+                ),
+            );
+            let before = said(&mut session, "h.lcf");
+            let result = ok(&mut session, id, params.clone());
+            let after = [said(&mut session, "h.lcf"), said(&mut session, "made.lcf")];
+            let (file, made, copied) = (text(&memory, "/p/h.lcf"), text(&memory, "/p/made.lcf"), result["text"].as_str().unwrap_or_default());
+            let wires = |text: &str| -> Vec<String> { text.lines().filter_map(|line| line.strip_prefix("    wire ")).map(str::to_owned).collect() };
+            let stays = wires(&file) == [format!("{route} via (304, 416)")] && wires(&made).is_empty() && wires(copied).is_empty();
+            if !before.is_empty() || !stays || after.iter().flatten().any(|said| said.contains("LC50")) {
+                wrong.push(format!("{id} {params}, `{route}`: before {before:?}, after {after:?}\n{file}\n{made}{copied}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Commands.md 6.7: `layout.arrange` "arranges the `nodes` and the routes of the wires between them". The node `y` gives the output `y`, which is
+/// a terminal and no node (spec 11), so `wire y -> y` is not between two of the nodes and keeps its points; `wire m -> y` is, and goes.
+#[test]
+fn arranging_a_node_keeps_the_route_to_the_output_that_it_gives() {
+    let program = "labcraft 1\n\nuse core\n\nfn f(x: f64) -> (y: f64) {\n    m = core.neg(x)\n    y = core.abs(m)\n}\n";
+    let to_the_output = "y -> y via (304, 416)";
+    let entries = ["m -> y via (120, 40)", to_the_output];
+    let found = routes_after(program, &entries, "layout.arrange", json!({ "file": "f.lcf", "nodes": ["m", "y"] }));
+    assert_eq!(found, (Vec::new(), wire_lines(&[to_the_output]), Vec::new()));
+}
+
+/// Commands.md 9.8: the route to an output goes when the line that gives that output is extracted, and into the new function when its value is
+/// made there. When that line stays, so does the route, also by the name `go`, which a reader takes for the input (R-2): `go = v` gives it to
+/// the wire of the input `v`. A node of an arm, extracted or not, has the name of an output each time, and never the entry of that output. When
+/// the new function gives the error that leaves by a line `err = e`, the route ends at its output `err`.
+#[test]
+fn the_route_to_an_output_goes_with_the_line_that_gives_it() {
+    let second_output = "use array\nuse core\n\nfn h(xs: [f64], c: bool) -> (y: f64, e: error) {\n    v, e = array.get(xs, 0)\n    y = match c {\n        true => {\n            e = core.abs(v)\n            yield e\n        }\n        false => yield v\n    }\n}\n";
+    let read_back = second_output.replace("    y = match", "    w = e\n    y = match");
+    let of_an_input = "use core\nuse time\n\nfn h(e1: error, c: bool) -> (y: f64, e1: error, e2: error) {\n    e1 = time.wait(1 ms, err: e1)\n    y = match c {\n        true => {\n            e2 = core.abs(1.0)\n            yield e2\n        }\n        false => yield 0.0\n    }\n    e2 = e1\n}\n";
+    let of_a_node = "use core\n\nfn h(x: f64, c: bool) -> (y: f64, z: f64) {\n    m = core.abs(x)\n    z = match c {\n        true => {\n            y = core.neg(x)\n            yield y\n        }\n        false => yield 0.0\n    }\n    y = m\n}\n";
+    let of_a_structure = "use time\n\nfn h(e: error) -> (y: f64, e: error) {\n    y, e = handle e {\n        ok => {\n            e = time.wait(1 ms)\n            yield (1.0, e)\n        }\n        _(other) => yield (0.0, other)\n    }\n}\n";
+    let of_an_error = "use time\n\nfn h(e0: error, c: bool) -> (y: f64, e: error) {\n    e = time.wait(1 ms, err: e0)\n    w = e\n    y = match c {\n        true => {\n            e = time.wait(2 ms, err: w)\n            s = handle e {\n                ok => yield 1.0\n                _(other) => yield 2.0\n            }\n            yield s\n        }\n        false => yield 0.0\n    }\n}\n";
+    let by_an_input_name = "use core\n\nfn h(go: f64, v: f64, c: bool) -> (y: f64, v: f64, go: f64) {\n    y = match c {\n        true => {\n            go = core.abs(1.0)\n            yield go\n        }\n        false => yield 0.0\n    }\n    v = v\n    go = v\n}\n";
+    let mut wrong = Vec::new();
+    for (case, program, entries, nodes, caller, made) in [
+        ("the second output of a node", second_output, &["e -> e"][..], json!(["v"]), &[][..], &["e -> e"][..]),
+        ("a line that reads an input", of_an_input, &["e1 -> e2"], json!(["e1", "@15"]), &[], &[]),
+        ("a line that reads a node extracted with it", of_a_node, &["m -> y"], json!(["m", "@14"]), &[], &["m -> y"]),
+        // The node of the arm goes too, and keeps the route that ends at it.
+        ("a second output, with the arm", second_output, &["e -> e", "v -> e"], json!(["v", "y"]), &[], &["e -> e", "v -> e"]),
+        ("a line that reads a node, with the arm", of_a_node, &["m -> y", "x -> y"], json!(["m", "z", "@14"]), &[], &["m -> y", "x -> y"]),
+        ("the second output of a structure", of_a_structure, &["e -> e"], json!(["y"]), &[], &["err -> err"]),
+        ("an error that the nodes read too", of_an_error, &["e -> e", "w -> e.err"], json!(["@6", "w", "y"]), &[], &["e -> err", "w -> e.err"]),
+        // `w = e`, which stays, still gives that name to the wire, from the call now.
+        ("a second name that stays", read_back.as_str(), &["w -> e"], json!(["v"]), &["w -> e"], &[]),
+        ("a line that stays", by_an_input_name, &["go -> v"], json!(["@8"]), &["go -> v"], &[]),
+    ] {
+        let routed: Vec<String> = entries.iter().map(|entry| format!("{entry} via (304, 416)")).collect();
+        let routed: Vec<&str> = routed.iter().map(String::as_str).collect();
+        let (left, taken, said) = routes_extracted(program, &routed, &nodes);
+        let ends = |wires: &[String]| wires.iter().filter_map(|wire| wire.split(" via ").next()).map(str::to_owned).collect::<Vec<_>>();
+        if (ends(&left), ends(&taken), &said) != (owned(caller), owned(made), &Vec::new()) {
+            wrong.push((case, left, taken, said));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec 11: the line `k = w` beside the node `e` gives the wire to the output `e` the name `k`, so `wire k -> e` names that wire. The `match`
+/// that holds the line extracted, nothing in the caller gives it that name, and the entry goes: the other `k`, of another `match` or of the
+/// body of the function, is another value.
+#[test]
+fn the_route_to_an_output_by_a_name_that_goes_does_not_stay() {
+    let entry = "k -> e via (304, 416)";
+    let of_a_match =
+        "    z = match c {\n        true => {\n            k = core.neg(v)\n            yield k\n        }\n        false => yield v\n    }\n";
+    for (k, z) in [("", of_a_match), ("    k = core.neg(v)\n", "    z = core.abs(k)\n")] {
+        let program = format!(
+            "use array\nuse core\n\nfn h(xs: [f64], c: bool) -> (y: f64, e: error, z: f64) {{\n    v, e = array.get(xs, 0)\n{k}    w = e\n    \
+             y = match c {{\n        true => {{\n            e = core.abs(v)\n            k = w\n            yield e\n        }}\n        \
+             false => yield v\n    }}\n{z}}}\n"
+        );
+        // A command that changes nothing here says that the file is clean, and keeps the entry.
+        let in_f = format!("labcraft 1\n\n{}", program.replace("fn h(", "fn f("));
+        let clean = routes_after(&in_f, &[entry], "node.place", json!({ "file": "f.lcf", "node": "v", "at": [40, 80] }));
+        assert_eq!(clean, (Vec::new(), wire_lines(&[entry]), Vec::new()), "{z}");
+        assert_eq!(routes_extracted(&program, &[entry], &json!(["y"])), (Vec::new(), Vec::new(), Vec::new()), "{z}");
+    }
 }
 
 /// A node moved into another frame (commands.md 6.7, `node.reframe`): the end and the bends of its open wire go as far as it

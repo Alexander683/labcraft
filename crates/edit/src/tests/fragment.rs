@@ -370,6 +370,59 @@ fn a_copy_and_a_paste_leave_the_wire_whose_input_another_entry_names() {
     assert_eq!(wires(pasted), ["    wire k -> y2.x via (16, 16)"], "{pasted}");
 }
 
+/// Spec 11 and commands.md 6.7: `wire y -> y` goes from the node `y` to the output that it gives, and `wire m -> y`, beside `y = m`, to that
+/// output too. A copy and a paste take no output, so these entries stay behind. An array that gives an output is a node in the copy, and once
+/// pasted (spec 5.1), so the route of its wire comes. `y` is taken in the function: `y2` (N-14).
+#[test]
+fn a_copy_and_a_paste_leave_the_routes_to_the_outputs() {
+    for (y, given, entries, kept) in [
+        ("f64", "core.add(m, 1)", "    wire m -> y via (120, 40)\n    wire y -> y via (300, 40)\n", "    wire m -> y via (120, 40)\n"),
+        ("f64", "m", "    wire m -> y via (300, 40)\n", ""),
+        ("[f64]", "[m, 1.0]", "    wire m -> y.0 via (120, 40)\n", "    wire m -> y.0 via (120, 40)\n"),
+    ] {
+        let layout = |entries: &str| if entries.is_empty() { String::new() } else { format!("\nlayout {{\n{entries}}}\n") };
+        let program = format!("use core\n\nfn f(x: f64) -> (y: {y}) {{\n    m = core.abs(x)\n    y = {given}\n}}\n{}", layout(entries));
+        let copied = format!("use core\n\nfn clipboard() -> () {{\n    m = core.abs()\n    y = {given}\n}}\n{}", layout(kept));
+        assert_eq!(copy(&program, &["m", "y"]).as_deref(), Ok(text(&copied).as_str()), "{given}");
+        let pasted = format!(
+            "use core\n\nfn f(x: f64) -> (y: f64) {{\n    a = core.add(x, 1)\n    b = core.mul(a, 2)\n    m = core.abs()\n    y2 = {given}\n    y = b\n}}\n{}",
+            layout(&kept.replace("-> y", "-> y2"))
+        );
+        gives(TWO, paste(&text(&program), 0, 0), &pasted);
+    }
+    // `#y` is the label of the node `k`, whatever output has the name `y`.
+    let nodes = |m: &str| format!("    m = core.abs({m})\n    #y: k = core.abs(m)\n");
+    let layout = "\nlayout {\n    wire m -> #y via (120, 40)\n}\n";
+    let labelled = format!("use core\n\nfn f(x: f64) -> (y: f64, z: f64) {{\n{}    y = m\n    z = k\n}}\n{layout}", nodes("x"));
+    let copied = text(&format!("use core\n\nfn clipboard() -> () {{\n{}}}\n{layout}", nodes("")));
+    assert_eq!(copy(&labelled, &["m", "#y"]).as_deref(), Ok(copied.as_str()));
+}
+
+/// Loops named as outputs of the function, each around the next one, and `wire w -> eN` for each: `w` is a second name of the value that the
+/// output takes, and no loop reads it, so each route goes to an output (spec 11) and stays behind. What a loop holds is walked for
+/// that, and each walk is paid from the budget of the entries: past it, the routes that are left come with the loops (commands.md 6.7).
+#[test]
+fn the_loops_named_as_outputs_are_paid_from_the_budget_of_the_entries() {
+    let copied = |loops: usize, elements: usize| {
+        let names: Vec<String> = (0..loops).map(|at| format!("e{at:02}")).collect();
+        let outputs: String = names.iter().map(|name| format!("{name}: [f64], ")).collect();
+        let starts: String = names.iter().map(|name| format!("{name} = for i{name} in xs {{\n")).collect();
+        let array = vec!["1.0"; elements].join(", ");
+        let ends: String = names.iter().skip(1).rev().map(|name| format!("last {name}\n}}\n")).collect();
+        let gives: String = names.iter().map(|name| format!("{name} = m\n")).collect();
+        let wires: String = names.iter().map(|name| format!("    wire w -> {name} via (8, 8)\n")).collect();
+        let before = format!(
+            "fn f(x: [f64], xs: [f64], c: bool) -> ({outputs}y: [f64]) {{\nm = [1.0]\nw = m\ny = match c {{\ntrue => {{\n\
+             {starts}a = [{array}]\nlast a\n}}\n{ends}yield e00\n}}\nfalse => yield x\n}}\n{gives}}}\n\nlayout {{\n{wires}}}\n"
+        );
+        let copied = copy(&before, &["m", "w", "y"]).unwrap_or_else(|error| panic!("{error:?}"));
+        copied.lines().filter(|line| line.starts_with("    wire w -> ")).count()
+    };
+    assert_eq!(copied(40, 1), 0);
+    let past_the_budget = copied(40, 20_000);
+    assert!((1..40).contains(&past_the_budget), "{past_the_budget} routes of 40");
+}
+
 /// Whether an entry ends at an output is asked of one table of the wires. This test guards against a timeout: with this many
 /// entries into a node that has the name of an output, a walk of the body for each entry takes about a minute instead of a second. It
 /// asserts no bound on the cost.
@@ -406,6 +459,99 @@ fn a_copy_beside_many_wires_of_a_name_that_many_bodies_bind_is_linear() {
     );
     let copied = "labcraft 1\n\nuse core\n\nfn clipboard() -> () {\n    a = core.abs()\n}\n";
     assert_eq!(copy(&before, &["a"]).as_deref(), Ok(copied));
+}
+
+/// The arm of `m` holds 20,000 nodes that read `k`, which stays behind. This test guards against a timeout: a walk of that arm for each node
+/// takes far longer. It asserts no bound on the cost.
+#[test]
+fn a_copy_of_an_arm_of_many_nodes_that_read_a_value_outside_is_linear() {
+    let arm = |c: &str, k: &str, x: &str| {
+        let lines: String = (0..20_000).map(|at| format!("            d{at:05} = core.add({k}, {at}.5)\n")).collect();
+        format!("    m = match {c} {{\n        true => {{\n{lines}            yield d00000\n        }}\n        false => yield {x}\n    }}\n")
+    };
+    let before =
+        format!("use core\n\nfn p(x: f64, ok: bool) -> (y: f64) {{\n    k = core.abs(x)\n{}    y = core.add(k, m)\n}}\n", arm("ok", "k", "x"));
+    let copied = copy(&before, &["m"]).unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(copied == text(&format!("use core\n\nfn clipboard() -> () {{\n{}}}\n", arm("?", "?", "?"))), "a node keeps `k`, or another line changed");
+}
+
+/// Structures in the order of a body (spec 5.2). From inside, a wire goes to each end of theirs: `v` and `n` to a `yield` of `m`, `t` to the
+/// `next` and `stop` to the `until` of `n`, `u` to the `last` of `p`, the label `#inc` to the `next` of `q`, `w` to the `collect` of `ys`.
+const STRUCTURES: &str = "    n = loop carry s = 0.0 {
+        stop = core.lt(s, 1.0)
+        t = core.add(s, 1.0)
+        next s = t
+        until stop
+    }
+    m = match ? {
+        true => {
+            v = core.abs(1.0)
+            yield v
+        }
+        false => yield n
+    }
+    p = for item in [1.0, 2.0] {
+        u = core.abs(item)
+        last u
+    }
+    q = loop carry r = m {
+        #inc: next r = core.add(r, 1.0)
+        until true
+    }
+    ys = for item in [1.0, 2.0] {
+        w = core.abs(item)
+        collect w
+    }
+";
+
+/// The `layout` of [`STRUCTURES`], whose corner is at (`x`, `y`). Two wires are in the frame of the structures, `m -> q.r`, to the start of a
+/// carry, and `n -> m.n`, to the edge of `m`, which `n` crosses. The others end at a structure from inside, so their points are in its frame,
+/// like the places of the nodes that it holds (spec 11).
+fn entries_of_structures(x: i64, y: i64) -> String {
+    let outer = |dx: i64, dy: i64| format!("({}, {})", x + dx, y + dy);
+    format!(
+        "layout {{
+    node m at {}
+    node n at {}
+    node p at {}
+    node q at {}
+    node stop at (16, 24)
+    node t at (16, 96)
+    node ys at {}
+    wire #inc -> q.r via (80, 48)
+    wire m -> q.r via {}
+    wire n -> m via (24, 56)
+    wire n -> m.n via {}
+    wire stop -> n via (80, 40)
+    wire t -> n.s via (80, 112)
+    wire u -> p via (80, 32)
+    wire v -> m via (80, 24)
+    wire w -> ys via (80, 40)
+}}
+",
+        outer(160, 0),
+        outer(0, 0),
+        outer(0, 160),
+        outer(320, 0),
+        outer(0, 320),
+        outer(280, 40),
+        outer(120, 80),
+    )
+}
+
+/// Spec 11: "a structure that moves moves what it holds, and its entries do not change". A copy counts the structures from their corner,
+/// (40, 80), and a paste puts that corner at (400, 200). Both leave the routes to the ends of the structures from inside as they are.
+#[test]
+fn a_copy_and_a_paste_keep_the_routes_to_the_ends_of_a_structure() {
+    let nodes = ["m", "n", "p", "q", "ys"];
+    let before = format!("use core\n\nfn f() -> () {{\n{STRUCTURES}}}\n\n{}", entries_of_structures(40, 80));
+    let copied = text(&format!("use core\n\nfn clipboard() -> () {{\n{STRUCTURES}}}\n\n{}", entries_of_structures(0, 0)));
+    assert_eq!(copy(&before, &nodes).as_deref(), Ok(copied.as_str()));
+    let pasted = format!(
+        "use core\n\nfn f(x: f64) -> (y: f64) {{\n    a = core.add(x, 1)\n    b = core.mul(a, 2)\n{STRUCTURES}    y = b\n}}\n\n{}",
+        entries_of_structures(400, 200)
+    );
+    gives(TWO, paste(&copied, 400, 200), &pasted);
 }
 
 #[test]

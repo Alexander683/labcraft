@@ -5507,6 +5507,8 @@ mod fields;
 mod in_its_box;
 #[path = "window/inspector.rs"]
 mod inspector;
+#[path = "window/lit.rs"]
+mod lit;
 #[path = "window/locked.rs"]
 mod locked;
 #[path = "window/menus.rs"]

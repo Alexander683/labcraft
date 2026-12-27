@@ -700,6 +700,9 @@ fn the_routes_inside_a_structure_go_with_it_to_a_new_function() {
     let of_one_name = "use core\n\nfn h(m: f64, c: bool) -> (y: f64) {\n    y = match c {\n        true => {\n            k = core.abs(m)\n            d = core.add(k, 1)\n            yield d\n        }\n        false => {\n            d = core.neg(m)\n            yield d\n        }\n    }\n}\n";
     let at_the_edge = "use core\n\nfn h(x: f64, c: bool) -> (t: f64) {\n    k = core.abs(x)\n    n = match c {\n        true => {\n            k = core.neg(x)\n            yield k\n        }\n        false => yield 1.0\n    }\n    t = core.add(n, k)\n}\n";
     let given_by_an_arm = "use core\n\nfn h(x: f64, c: bool) -> (n: f64) {\n    k = core.abs(x)\n    n = match c {\n        true => {\n            j = core.neg(x)\n            yield j\n        }\n        false => yield k\n    }\n}\n";
+    // The arm yields `i`, or `b`, a second name of the value that the entry names `j`, or `e`.
+    let by_a_second_name = given_by_an_arm.replace("            yield j\n", "            i = j\n            yield i\n");
+    let error_by_a_second_name = chain.replace("d = time.wait(1 ms, err: e)", "b = e").replace("yield d", "yield b").replace("use time\n\n", "");
     let hidden = "use core\n\nfn h(x: f64, c: bool) -> (n: f64, z: f64) {\n    k = core.abs(x)\n    n = match c {\n        true => {\n            k = core.neg(x)\n            yield k\n        }\n        false => yield x\n    }\n    z = core.neg(k)\n}\n";
     let beside_a_node_of_its_name = "use time\n\nfn h(e: error, c: bool) -> (y: error) {\n    y = match c {\n        true => {\n            d = match c {\n                true => {\n                    d = time.wait(1 ms, err: e)\n                    yield d\n                }\n                false => yield none\n            }\n            yield d\n        }\n        false => yield none\n    }\n}\n";
     let given_twice = "use errors\n\nfn h(e: error, c: bool) -> (y: error) {\n    y = match c {\n        true => {\n            d = errors.merge(e, e)\n            yield d\n        }\n        false => yield none\n    }\n}\n";
@@ -744,6 +747,8 @@ fn the_routes_inside_a_structure_go_with_it_to_a_new_function() {
         ),
         ("the edge of the selection", at_the_edge, &["k -> n via (8, 8)", "k -> t.b via (120, 40)"], json!(["n", "t"]), &[], &["k -> n via (8, 8)"]),
         ("the end of an arm", given_by_an_arm, &["k -> n via (8, 8)", "k -> n.k via (16, 16)"], json!(["n"]), &[], &["k -> n via (8, 8)"]),
+        ("the end of an arm, by a second name", &by_a_second_name, &["j -> n via (8, 8)"], json!(["n"]), &[], &["j -> n via (8, 8)"]),
+        ("the error chain, by a second name", &error_by_a_second_name, &["e -> o via (24, 24)"], json!(["done"]), &[], &["err -> o via (24, 24)"]),
         ("a hidden name", hidden, &["k -> n via (8, 8)", "k -> z via (200, 40)"], json!(["n"]), &["k -> z via (200, 40)"], &["k -> n via (8, 8)"]),
         ("an input of two nodes of one name", beside_a_node_of_its_name, &["e -> d.e via (8, 8)", "e -> d.err via (16, 16)"], json!(["y"]), &[], &[]),
         ("a value given twice", given_twice, &["e -> d via (8, 8)"], json!(["y"]), &[], &["err -> d via (8, 8)"]),
@@ -4511,6 +4516,518 @@ fn a_loop_copied_takes_its_open_wires_with_it() {
     assert!(after.contains("for e2 in ") && after.contains("    wire e -> ? at (90, 90)\n"), "{after}");
 }
 
+/// What `check` says of the file `file`, each code with its message.
+fn found_in(session: &mut Session, file: &str) -> Vec<String> {
+    let report = ok(session, "library.check", json!({}));
+    let found = report["diagnostics"].as_array().into_iter().flatten().filter(|found| found["file"] == file);
+    found.map(|found| format!("{}: {}", found["code"].as_str().unwrap_or_default(), found["message"])).collect()
+}
+
+/// What `check` says of `program`, a function `h`, then the text that `fragment.copy` of `nodes` gives, and the file once that text is
+/// pasted into the same function at (40, 400).
+fn copied_and_pasted(program: &str, nodes: &[&str]) -> (Vec<String>, String, String) {
+    let (mut session, memory) = session();
+    memory.put("/p/h.lcf", program);
+    let before = found_in(&mut session, "h.lcf");
+    let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": nodes }));
+    let copied = result["text"].as_str().unwrap_or_default().to_owned();
+    ok(&mut session, "fragment.paste", json!({ "file": "h.lcf", "text": copied, "at": [40, 400] }));
+    (before, copied, text(&memory, "/p/h.lcf"))
+}
+
+/// A notifier and a loop that waits on it. The places are fixed, so that a copy holds none that the drawing chose.
+const WAITS_ON_A_NOTIFIER: &str = "labcraft 1
+
+use notifier
+
+fn h(x: f64) -> (y: f64) {
+    q = notifier.new(x)
+    m = loop carry n = 0.0 {
+        e = events {
+            q(v) => yield v
+        }
+        next n = e
+        until true
+    }
+    y = m
+}
+
+layout {
+    node e at (16, 24)
+    node m at (200, 80)
+    node q at (40, 80)
+}
+";
+
+/// Commands.md 6.7: "A name already taken in the function […] gets a suffix (N-14), and its readers in the fragment follow". The arm of an
+/// `events` reads the notifier that it waits on by its name (spec 5.2, 6.5), so the loop pasted waits on `q2`, pasted with it. The input `x`
+/// is not in the copy: the last positional argument, left out (9.1). The carry `n` and the `v` of the arm hide what has their names (R-3).
+#[test]
+fn a_pasted_events_waits_on_the_notifier_that_is_pasted_with_it() {
+    let (before, copied, pasted) = copied_and_pasted(WAITS_ON_A_NOTIFIER, &["q", "m"]);
+    assert_eq!(before, Vec::<String>::new());
+    let fragment = "labcraft 1
+
+use notifier
+
+fn clipboard() -> () {
+    q = notifier.new()
+    m = loop carry n = 0.0 {
+        e = events {
+            q(v) => yield v
+        }
+        next n = e
+        until true
+    }
+}
+
+layout {
+    node e at (16, 24)
+    node m at (160, 0)
+    node q at (0, 0)
+}
+";
+    assert_eq!(copied, fragment);
+    let after = "labcraft 1
+
+use notifier
+
+fn h(x: f64) -> (y: f64) {
+    q = notifier.new(x)
+    m = loop carry n = 0.0 {
+        e = events {
+            q(v) => yield v
+        }
+        next n = e
+        until true
+    }
+    q2 = notifier.new()
+    m2 = loop carry n = 0.0 {
+        e2 = events {
+            q2(v) => yield v
+        }
+        next n = e2
+        until true
+    }
+    y = m
+}
+
+layout {
+    node e at (16, 24)
+    node e2 at (16, 24)
+    node m at (200, 80)
+    node m2 at (200, 400)
+    node q at (40, 80)
+    node q2 at (40, 400)
+}
+";
+    assert_eq!(pasted, after);
+}
+
+/// The notifier is not in the copy: the arm keeps its name (commands.md 6.7, 9.1), and waits on the one of the function.
+#[test]
+fn a_pasted_events_waits_on_the_notifier_that_is_not_in_the_copy() {
+    let (before, copied, pasted) = copied_and_pasted(WAITS_ON_A_NOTIFIER, &["m"]);
+    assert_eq!(before, Vec::<String>::new());
+    let fragment = "labcraft 1
+
+fn clipboard() -> () {
+    m = loop carry n = 0.0 {
+        e = events {
+            q(v) => yield v
+        }
+        next n = e
+        until true
+    }
+}
+
+layout {
+    node e at (16, 24)
+    node m at (0, 0)
+}
+";
+    assert_eq!(copied, fragment);
+    let after = "labcraft 1
+
+use notifier
+
+fn h(x: f64) -> (y: f64) {
+    q = notifier.new(x)
+    m = loop carry n = 0.0 {
+        e = events {
+            q(v) => yield v
+        }
+        next n = e
+        until true
+    }
+    m2 = loop carry n = 0.0 {
+        e2 = events {
+            q(v) => yield v
+        }
+        next n = e2
+        until true
+    }
+    y = m
+}
+
+layout {
+    node e at (16, 24)
+    node e2 at (16, 24)
+    node m at (200, 80)
+    node m2 at (40, 400)
+    node q at (40, 80)
+}
+";
+    assert_eq!(pasted, after);
+}
+
+/// Spec R-3: the carry `q` hides the notifier in the loop, so the arm waits on the carry, which keeps its name. Its initial value is read
+/// outside the loop (spec 6.2), and follows.
+#[test]
+fn a_pasted_events_waits_on_the_carry_that_hides_the_notifier() {
+    let waits = |m: &str, q: &str, e: &str| {
+        format!(
+            "    {m}, _ = loop carry n = 0.0, carry q = {q} {{\n        {e} = events {{\n            q(v) => yield v\n        }}\n        next n = {e}\n        \
+             next q = q\n        until true\n    }}\n"
+        )
+    };
+    let head = "labcraft 1\n\nuse notifier\n\nfn h(x: f64) -> (y: f64) {\n    q = notifier.new(x)\n";
+    let first = waits("m", "q", "e");
+    let program = format!("{head}{first}    y = m\n}}\n\nlayout {{\n    node e at (16, 24)\n    node m at (200, 80)\n    node q at (40, 80)\n}}\n");
+    let (before, _, pasted) = copied_and_pasted(&program, &["q", "m"]);
+    assert_eq!(before, Vec::<String>::new());
+    let after = format!(
+        "{head}{first}    q2 = notifier.new()\n{}    y = m\n}}\n\nlayout {{\n    node e at (16, 24)\n    node e2 at (16, 24)\n    \
+         node m at (200, 80)\n    node m2 at (200, 400)\n    node q at (40, 80)\n    node q2 at (40, 400)\n}}\n",
+        waits("m2", "q2", "e2")
+    );
+    assert_eq!(pasted, after);
+}
+
+/// Spec 6.5 and R-23: the source of an arm is an element of the panel, whatever value has its name, else the value that the body of its `events`
+/// sees (R-3). The arm of a pasted `events` follows the name of that value (commands.md 6.7), and keeps that of an element, or of a value that is
+/// not pasted. The text says which it is: a paste takes no `panel` section, and an element of the function that takes the text is none of the text.
+#[test]
+fn each_source_of_a_pasted_events_waits_on_what_it_names_in_the_text() {
+    let two = "    p = notifier.new(initial: true)\n    q = notifier.new(initial: false)\n";
+    let element = "\npanel {\n    control q: switch\n}\n";
+    let made = |name: &str| format!("    {name} = notifier.new(initial: false)\n");
+    let waits = |first: &str, sources: &[&str]| {
+        let arms: String = sources.iter().map(|source| format!("            {source}(v) => yield v\n")).collect();
+        format!("    #w: _ = loop {{\n{first}        stop = events {{\n{arms}        }}\n        until stop\n    }}\n")
+    };
+    let hides = |name: &str| waits(&format!("        {name} = notifier.new(initial: true)\n"), &[name]);
+    let deep = |source: &str| {
+        format!(
+            "    #w: _ = loop {{\n        #inner: _ = loop {{\n            stop = events {{\n                {source}(v) => yield v\n            }}\n            \
+             until stop\n        }}\n        until true\n    }}\n"
+        )
+    };
+    let carries = |name: &str| {
+        let head = format!("    w = loop carry {name} = ? {{\n");
+        waits("", &[name, "q2"])
+            .replace("    #w: _ = loop {\n", &head)
+            .replace("        until", &format!("        next {name} = {name}\n        until"))
+    };
+    let q = made("q");
+    let mut wrong = Vec::new();
+    // The lines and the panel of the function that takes the text, then the signature, the lines and the panel of the text, and the lines pasted.
+    for (case, (lines, panel), (signature, copied, of_the_text), pasted) in [
+        (
+            "an arm on the notifier pasted beside an arm on another",
+            (two, ""),
+            ("() -> ()", format!("{q}{}", waits("", &["p", "q"])), ""),
+            format!("{}{}", made("q2"), waits("", &["p", "q2"])),
+        ),
+        ("two bodies deep", (two, ""), ("() -> ()", format!("{q}{}", deep("q")), ""), format!("{}{}", made("q2"), deep("q2"))),
+        // One name of the text takes one new name, in each body that binds it.
+        (
+            "a line of the loop that hides the notifier",
+            (two, ""),
+            ("() -> ()", format!("{q}{}", hides("q")), ""),
+            format!("{}{}", made("q2"), hides("q2")),
+        ),
+        // `q2` is taken in the text, so `q` takes `q3`, and no arm takes a new name twice.
+        (
+            "a notifier of the text that has the first suffix",
+            (two, ""),
+            ("() -> ()", format!("{q}    q2 = notifier.new(initial: true)\n{}", waits("", &["q", "q2"])), ""),
+            format!("    q2 = notifier.new(initial: true)\n{}{}", made("q3"), waits("", &["q3", "q2"])),
+        ),
+        // The text has no line `q2`: that arm keeps its name, and no value pasted takes the name.
+        (
+            "an arm on a notifier that has the first suffix, and is not in the text",
+            (two, ""),
+            ("() -> ()", format!("{q}{}", waits("", &["q", "q2"])), ""),
+            format!("{}{}", made("q3"), waits("", &["q3", "q2"])),
+        ),
+        ("the same, beside a carry that gives up its name to an element", ("", element), ("() -> ()", carries("q"), ""), carries("q3")),
+        (
+            "an element of the function that takes the text",
+            ("", element),
+            ("() -> ()", format!("{q}{}", waits("", &["q"])), ""),
+            format!("{}{}", made("q2"), waits("", &["q2"])),
+        ),
+        // Controls: these arms keep their names.
+        (
+            "an element of the panel of the text",
+            ("", element),
+            ("() -> ()", format!("{q}{}", waits("", &["q"])), element),
+            format!("{}{}", made("q2"), waits("", &["q"])),
+        ),
+        // A reader of the name of an input and an output reads the input (R-2), and no input is pasted.
+        (
+            "an input of the text that has the name of its output",
+            (two, ""),
+            ("(q: notifier<bool>) -> (q: notifier<bool>)", format!("{q}{}", waits("", &["q"])), ""),
+            format!("{}{}", made("q2"), waits("", &["q"])),
+        ),
+    ] {
+        let (mut session, memory) = session();
+        let program = |pasted: &str| format!("labcraft 1\n\nuse notifier\n\nfn h(x: f64) -> (y: f64) {{\n{lines}{pasted}    y = x\n}}\n{panel}");
+        memory.put("/p/h.lcf", program(""));
+        let fragment = format!("labcraft 1\n\nuse notifier\n\nfn g{signature} {{\n{copied}}}\n{of_the_text}");
+        let result = session.execute("fragment.paste", &json!({ "file": "h.lcf", "text": fragment, "at": [40, 400] }));
+        let after = text(&memory, "/p/h.lcf");
+        if after != program(&pasted) {
+            wrong.push(format!("=== {case}: refused {:?}\n{after}", result.err()));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 9 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Spec R-2: an arm that waits on `q`, an input and an output of the function, waits on the input, and nothing reads the line that gives the output.
+/// The text of a copy has no input (commands.md 6.7), so that line takes a suffix there, with its place and its routes. The route of the input
+/// stays behind. Pasted into the function, the arm waits on the input; in another one, its name waits for a notifier (9.1).
+#[test]
+fn a_copy_keeps_an_arm_on_the_input_apart_from_the_line_of_the_output_of_its_name() {
+    let (mut session, memory) = session();
+    let event = |e: &str| format!("    {e} = events {{\n        q(v) => yield v\n    }}\n");
+    let layout = |entries: &str| format!("\nlayout {{\n{entries}}}\n");
+    let function = |lines: &str, entries: &str| {
+        let head = "labcraft 1\n\nuse core\nuse notifier\n\nfn h(c: bool, q: notifier<bool>) -> (q: notifier<bool>, y: bool) {\n";
+        format!("{head}{lines}    y = e\n}}\n{}", layout(entries))
+    };
+    let program = function(
+        &format!("{}    k = core.not(c)\n    q = notifier.new(k)\n", event("e")),
+        "    node e at (320, 80)\n    node k at (40, 80)\n    node q at (200, 80)\n    wire k -> q via (160, 96)\n    wire q -> e via (240, 160)\n",
+    );
+    // The arm reads the input, so its line comes before that of `q` (spec 5.2).
+    memory.put("/p/h.lcf", program.as_str());
+    assert_eq!((is_canonical(&program), found_in(&mut session, "h.lcf")), (true, Vec::new()));
+    let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": ["e", "k", "q"] }));
+    let copied = result["text"].as_str().unwrap_or_default().to_owned();
+    let lines = format!("{}    k = core.not()\n    q2 = notifier.new(k)\n", event("e"));
+    let entries = layout("    node e at (280, 0)\n    node k at (0, 0)\n    node q2 at (160, 0)\n    wire k -> q2 via (120, 16)\n");
+    ok(&mut session, "fragment.paste", json!({ "file": "h.lcf", "text": copied, "at": [40, 400] }));
+    ok(&mut session, "fragment.paste", json!({ "file": "f.lcf", "text": copied, "at": [0, 0] }));
+    let twice = function(
+        &format!("{}{}    k = core.not(c)\n    k2 = core.not()\n    q = notifier.new(k)\n    q2 = notifier.new(k2)\n", event("e"), event("e2")),
+        "    node e at (320, 80)\n    node e2 at (320, 400)\n    node k at (40, 80)\n    node k2 at (40, 400)\n    node q at (200, 80)\n    \
+         node q2 at (200, 400)\n    wire k -> q via (160, 96)\n    wire k2 -> q2 via (160, 416)\n    wire q -> e via (240, 160)\n",
+    );
+    let uses = "labcraft 1\n\nuse core\nuse notifier\n\n";
+    let found = [copied, text(&memory, "/p/h.lcf"), text(&memory, "/p/f.lcf")];
+    let expected = [
+        format!("{uses}fn clipboard() -> () {{\n{lines}}}\n{entries}"),
+        twice,
+        format!("{uses}fn f(x: f64) -> (y: f64) {{\n{lines}    y = x\n}}\n{entries}"),
+    ];
+    assert!(found == expected, "{}", found.join("\n"));
+}
+
+/// As [`a_copy_keeps_an_arm_on_the_input_apart_from_the_line_of_the_output_of_its_name`], by the lines of the text alone: a line takes a suffix only
+/// when an arm would wait on it in place of the input, and one that the text does not read.
+#[test]
+fn a_copy_renames_only_the_line_that_an_arm_would_wait_on() {
+    let on = |sources: &[&str]| {
+        let arms: String = sources.iter().map(|source| format!("        {source}(v) => yield v\n")).collect();
+        format!("    e = events {{\n{arms}    }}\n")
+    };
+    let made = |name: &str| format!("    {name} = notifier.new(initial: false)\n");
+    let own = "    #w: _ = loop {\n        q = notifier.new(initial: true)\n        stop = events {\n            q(v) => yield v\n        }\n        until stop\n    }\n";
+    let mut wrong = Vec::new();
+    for (case, lines, nodes, copied) in [
+        ("an arm on `q2` beside it", format!("{}{}", on(&["q", "q2"]), made("q")), &["e", "q"][..], format!("{}{}", on(&["q", "q2"]), made("q3"))),
+        // Controls: the text has the names of the function.
+        ("the line stays behind", format!("{}{}", on(&["q"]), made("q")), &["e"], on(&["q"])),
+        // Two lines have the name `q`: `@6` is the first line of the function.
+        ("the arm reads a line of its loop", format!("{}{own}", made("q")), &["@6", "#w"], format!("{}{own}", made("q"))),
+        ("a loop of the copy binds the name too", format!("{}{}{own}", on(&["q"]), made("q")), &["e", "#w"], format!("{}{own}", on(&["q"]))),
+    ] {
+        let (mut session, memory) = session();
+        let head = "fn h(q: notifier<bool>, q2: notifier<bool>) -> (q: notifier<bool>)";
+        let program = format!("labcraft 1\n\nuse notifier\n\n{head} {{\n{lines}}}\n");
+        memory.put("/p/h.lcf", program.as_str());
+        let (canonical, before) = (is_canonical(&program), found_in(&mut session, "h.lcf"));
+        let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": nodes }));
+        let found = result["text"].as_str().unwrap_or_default();
+        if !canonical || !before.is_empty() || !found.contains(&format!("fn clipboard() -> () {{\n{copied}}}\n")) {
+            wrong.push(format!("=== {case}: canonical {canonical}, before {before:?}\n{found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 4 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A structure `m` for each end that a wire reaches from inside (spec 11), and that end as an entry names it. The end reads the value of `a`
+/// by the name `read`: `a`, or `b`, which the line `b = a` gives to its wire.
+fn ends_from_inside(read: &str) -> [(&'static str, String, &'static str); 5] {
+    let each = |line: &str| format!("    m = for item in [1.0, 2.0] {{\n        a = core.abs(item)\n        b = a\n        {line}\n    }}\n");
+    [
+        (
+            "yield",
+            format!(
+                "    m = match c {{\n        true => {{\n            a = core.abs(1.0)\n            b = a\n            yield {read}\n        }}\n        \
+                 false => yield 0.0\n    }}\n"
+            ),
+            "m",
+        ),
+        (
+            "next",
+            format!(
+                "    m = loop carry s = 0.0 {{\n        a = core.add(s, 1.0)\n        b = a\n        next s = {read}\n        until true\n    }}\n"
+            ),
+            "m.s",
+        ),
+        ("collect", each(&format!("collect {read}")), "m"),
+        ("last", each(&format!("last {read}")), "m"),
+        (
+            "until",
+            format!("    m = loop carry s = 0.0 {{\n        a = core.lt(s, 1.0)\n        b = a\n        next s = s\n        until {read}\n    }}\n"),
+            "m",
+        ),
+    ]
+}
+
+/// The `layout` of a structure of [`ends_from_inside`] at `m`: the node `a` and the route of its wire to the end `end`, both in the frame of
+/// the structure.
+fn routed_from_inside(m: &str, end: &str) -> String {
+    format!("\nlayout {{\n    node a at (16, 24)\n    node m at {m}\n    wire a -> {end} via (120, 48)\n}}\n")
+}
+
+/// Spec 11: "the points after `via` are waypoints of the route, in the frame of the wire", and "a structure that moves moves what it holds, and
+/// its entries do not change". The line `b = a` gives the wire of `a` a second name, so `wire a -> m` names the wire inside `m`, by whichever of its
+/// two names the end reads it. A copy counts `m` from its corner, (56, 40), and leaves the points as they are. The selector `c` comes from
+/// outside: a hole (commands.md 9.1).
+#[test]
+fn a_copy_keeps_the_route_to_an_end_that_reads_a_second_name() {
+    let mut wrong = Vec::new();
+    for read in ["a", "b"] {
+        for (end, lines, to) in ends_from_inside(read) {
+            let (mut session, memory) = session();
+            memory.put("/p/h.lcf", format!("labcraft 1\n\nuse core\n\nfn h(c: bool) -> () {{\n{lines}}}\n{}", routed_from_inside("(56, 40)", to)));
+            let before = found_in(&mut session, "h.lcf");
+            let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": ["m"] }));
+            let copied = result["text"].as_str().unwrap_or_default();
+            let lines = lines.replace("match c", "match ?");
+            let expected = format!("labcraft 1\n\nuse core\n\nfn clipboard() -> () {{\n{lines}}}\n{}", routed_from_inside("(0, 0)", to));
+            if !before.is_empty() || copied != expected {
+                wrong.push(format!("=== `{end} {read}`: before {before:?}\n{copied}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 10 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// As [`a_copy_keeps_the_route_to_an_end_that_reads_a_second_name`], for the paste of a right copy: `m` goes to (400, 200), and the points of the
+/// wire inside it stay.
+#[test]
+fn a_paste_keeps_the_route_to_an_end_that_reads_a_second_name() {
+    let mut wrong = Vec::new();
+    for read in ["a", "b"] {
+        for (end, lines, to) in ends_from_inside(read) {
+            let (mut session, memory) = session();
+            let before = found_in(&mut session, "f.lcf");
+            let lines = lines.replace("match c", "match ?");
+            let fragment = format!("labcraft 1\n\nuse core\n\nfn clipboard() -> () {{\n{lines}}}\n{}", routed_from_inside("(0, 0)", to));
+            ok(&mut session, "fragment.paste", json!({ "file": "f.lcf", "text": fragment, "at": [400, 200] }));
+            let pasted = text(&memory, "/p/f.lcf");
+            let layout = routed_from_inside("(400, 200)", to);
+            let expected = format!("labcraft 1\n\nuse core\n\nfn f(x: f64) -> (y: f64) {{\n{lines}    y = x\n}}\n{layout}");
+            if !before.is_empty() || pasted != expected {
+                wrong.push(format!("=== `{end} {read}`: before {before:?}\n{pasted}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 10 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Whether `program` is as `fmt` writes it (spec 5.2), so that its lines are those that a command names by `@N`.
+fn is_canonical(program: &str) -> bool {
+    let formatted = labcraft_format::format(program.as_bytes(), &mut labcraft_types::Interner::default(), &Limits::default());
+    formatted.text.as_deref() == Some(program)
+}
+
+/// Spec 11: `wire a -> m` names, of several wires of `a` to the structure `m`, the one that reaches an input without a name, from outside the
+/// selector, from inside a `yield` or a `collect`. A copy and a paste move the points of a wire in the frame of `m`, as `m` itself, and leave
+/// those of a wire inside `m`. An `a` of the frame and an `a` inside `m` are two values, whatever names they share (R-3).
+#[test]
+fn a_copy_and_a_paste_move_the_points_of_the_wires_beside_a_structure_alone() {
+    let mut wrong = Vec::new();
+    // Each entry with its point, and whether that point is in the frame of `m`. The corner of the nodes is (56, 40).
+    for (case, nodes, lines, entries) in [
+        (
+            "the value of the frame that `m` collects by its second name",
+            &["a", "b", "m"][..],
+            "    a = core.abs(1.0)\n    b = a\n    m = for item in [1.0, 2.0] {\n        collect b\n    }\n",
+            &[
+                ("node a at", (56, 40), true),
+                ("node m at", (200, 88), true),
+                ("wire a -> m via", (120, 48), false),
+                ("wire a -> m.a via", (120, 64), true),
+            ][..],
+        ),
+        (
+            "a node of the frame that has the name of the value inside",
+            &["#k", "m"],
+            "    #k: a = core.abs(1.0)\n    m = for item in [1.0, 2.0] {\n        a = core.abs(item)\n        b = a\n        collect b\n    }\n",
+            &[("node #k at", (56, 40), true), ("node a at", (16, 24), false), ("node m at", (200, 88), true), ("wire a -> m via", (120, 48), false)],
+        ),
+        // Controls: the selector, which the second row must not take for a wire inside.
+        (
+            "the selector by its second name",
+            &["a", "b", "m"],
+            "    a = core.lt(1.0, 2.0)\n    b = a\n    m = match b {\n        true => yield 1.0\n        false => yield 0.0\n    }\n",
+            &[("node a at", (56, 40), true), ("node m at", (200, 88), true), ("wire a -> m via", (120, 48), true)],
+        ),
+        (
+            "the selector, of the name of a value inside that goes to no end",
+            &["#k", "m"],
+            "    #k: a = core.lt(1.0, 2.0)\n    m = match a {\n        true => {\n            a = core.abs(1.0)\n            d = core.neg(a)\n            \
+             yield d\n        }\n        false => yield 0.0\n    }\n",
+            &[
+                ("node #k at", (56, 40), true),
+                ("node a at", (16, 24), false),
+                ("node d at", (160, 24), false),
+                ("node m at", (200, 88), true),
+                ("wire a -> m via", (120, 48), true),
+            ],
+        ),
+    ] {
+        let program = |head: &str, last: &str, (dx, dy): (i64, i64)| {
+            let line = |(entry, (x, y), moves): &(&str, (i64, i64), bool)| {
+                let (x, y) = if *moves { (x + dx, y + dy) } else { (*x, *y) };
+                format!("    {entry} ({x}, {y})\n")
+            };
+            let entries: String = entries.iter().map(line).collect();
+            format!("labcraft 1\n\nuse core\n\nfn {head} {{\n{lines}{last}}}\n\nlayout {{\n{entries}}}\n")
+        };
+        let (mut session, memory) = session();
+        let before = program("h() -> ()", "", (0, 0));
+        memory.put("/p/h.lcf", before.as_str());
+        let found = found_in(&mut session, "h.lcf");
+        let result = ok(&mut session, "fragment.copy", json!({ "file": "h.lcf", "nodes": nodes }));
+        let (copied, clipboard) = (result["text"].as_str().unwrap_or_default(), program("clipboard() -> ()", "", (-56, -40)));
+        ok(&mut session, "fragment.paste", json!({ "file": "f.lcf", "text": clipboard, "at": [400, 200] }));
+        let pasted = text(&memory, "/p/f.lcf");
+        let canonical = is_canonical(&before);
+        if !canonical || !found.is_empty() || copied != clipboard || pasted != program("f(x: f64) -> (y: f64)", "    y = x\n", (344, 160)) {
+            wrong.push(format!("=== {case}: canonical {canonical}, before {found:?}\n{copied}\n{pasted}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 4 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The name of an output that a line gives reads the input once an input bears it (R-2): an open wire from that line would
 /// change its start, so the name is taken.
 #[test]
@@ -4539,6 +5056,430 @@ fn a_function_made_of_nodes_keeps_the_open_wire_of_err() {
         assert!(made.contains(expected), "{expected}: {made}");
     }
     assert!(!text(&memory, "/p/h.lcf").contains("-> ?"), "{}", text(&memory, "/p/h.lcf"));
+}
+
+/// Spec 11: `x = y` "gives the wire of `y` a second name", so `wire q -> z` is the wire of `rec`, which the loop names `q`, to the output `z`.
+/// The constant `q` of an arm is another value (R-3), which does not go to `z`. Made a function, it takes the entries "of the nodes and of the
+/// wires between them", and the routes that cross the edge of the selection (commands.md 9.8): that wire is none of these, and its entry stays.
+#[test]
+fn the_route_to_an_output_stays_when_a_constant_that_has_the_name_of_its_start_is_extracted() {
+    let mut wrong = Vec::new();
+    for (case, inputs, constant, entry) in [
+        ("the name of the constant", "c: bool, rec: f64", "q", "q -> z"),
+        ("that of an input too, which the arm hides", "c: bool, q: f64, rec: f64", "q", "q -> z"),
+        // Controls: a constant of another name, and an entry by the first name of the wire.
+        ("another name than the constant", "c: bool, rec: f64", "k", "q -> z"),
+        ("the first name of the wire", "c: bool, rec: f64", "q", "rec -> z"),
+    ] {
+        let (mut session, memory) = session();
+        memory.put(
+            "/p/h.lcf",
+            format!(
+                "labcraft 1\n\nuse core\n\nfn h({inputs}) -> (y: f64, z: f64) {{\n    l = loop carry s = 0.0 {{\n        q = rec\n        \
+                 next s = core.add(q, s)\n        until true\n    }}\n    y = match c {{\n        true => {{\n            {constant} = 1.5\n            \
+                 yield {constant}\n        }}\n        false => yield l\n    }}\n    z = rec\n}}\n\nlayout {{\n    wire {entry} via (304, 416)\n}}\n"
+            ),
+        );
+        let before = found_in(&mut session, "h.lcf");
+        // The line of the constant.
+        ok(&mut session, "function.extract", json!({ "file": "h.lcf", "nodes": ["@13"], "name": "made" }));
+        let after = [found_in(&mut session, "h.lcf"), found_in(&mut session, "made.lcf")].concat();
+        let (caller, made) = (text(&memory, "/p/h.lcf"), text(&memory, "/p/made.lcf"));
+        let wires: Vec<&str> = caller.lines().chain(made.lines()).filter(|line| line.starts_with("    wire ")).collect();
+        let extracted = caller.contains(&format!("{constant} = made()\n")) && made.contains(&format!("    {constant} = 1.5\n"));
+        let stays = wires == [format!("    wire {entry} via (304, 416)")] && caller.contains(wires[0]);
+        if !before.is_empty() || !after.is_empty() || !extracted || !stays {
+            wrong.push(format!("=== {case}: before {before:?}, after {after:?}\n{caller}\n{made}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 4 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Commands.md 9.8: a wire that crosses the edge of the nodes extracted loses its route. `w = m` gives the wire to the output `y` a second name, and
+/// `wire w -> y` names it. Once the line `y = m` is in the new function, nothing gives that name to the wire of the output, so the entry goes,
+/// whether or not a node of an arm is named `y` too.
+#[test]
+fn a_route_by_a_second_name_goes_with_the_line_that_gives_the_output() {
+    let mut wrong = Vec::new();
+    for (case, node) in [("a node `y` in an arm", "y"), ("no such node", "a")] {
+        let (mut session, memory) = session();
+        memory.put("/p/h.lcf", beside_a_second_name_of_an_output(node));
+        let before = found_in(&mut session, "h.lcf");
+        ok(&mut session, "function.extract", json!({ "file": "h.lcf", "nodes": ["@16"], "name": "made" }));
+        let (caller, made) = (text(&memory, "/p/h.lcf"), text(&memory, "/p/made.lcf"));
+        if !before.is_empty() || caller.contains("    wire ") || made.contains("    wire ") {
+            wrong.push(format!("=== {case}: before {before:?}, after {:?}\n{caller}\n{made}", found_in(&mut session, "h.lcf")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 2 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A function whose line 16, `y = m`, gives the output `y`, to which `wire w -> y` goes by the second name that `w = m` gives. An arm holds
+/// a node named `node`.
+fn beside_a_second_name_of_an_output(node: &str) -> String {
+    format!(
+        "labcraft 1\n\nuse core\n\nfn h(c: bool, x: f64) -> (q: f64, y: f64, z: f64) {{\n    m = core.abs(x)\n    w = m\n    q = core.neg(w)\n    \
+         z = match c {{\n        true => {{\n            {node} = core.neg(1.0)\n            yield {node}\n        }}\n        false => yield 0.0\n    }}\n    \
+         y = m\n}}\n\nlayout {{\n    wire w -> y via (304, 416)\n}}\n"
+    )
+}
+
+/// The last line of `program` that is `line`, but for its indentation, as a command names the node there.
+fn at_line(program: &str, line: &str) -> String {
+    let at = program.lines().enumerate().filter(|(_, text)| text.trim() == line).last().map_or(0, |(at, _)| at + 1);
+    format!("@{at}")
+}
+
+/// Spec 11 and commands.md 9.8: an entry that ends at the output `z` names the wire that `z` takes, by any name that a line of any body gives
+/// that wire. Of a line made a function, only the wires that reach the line, or start at it, lose their route. So the entry stays when a value that
+/// stays still gives its name to that wire, and goes when none does. A value of the same name on another wire says nothing (R-3).
+#[test]
+fn the_route_to_an_output_stays_while_a_value_that_stays_names_its_wire() {
+    let (given, inside) = ("(c: bool, rec: f64, x: f64) -> (y: f64, z: f64)", "(c: bool, x: f64) -> (y: f64, z: f64)");
+    let a_loop =
+        |lines: &str, adds: &str| format!("    l = loop carry s = 0.0 {{\n{lines}        next s = core.add({adds}, s)\n        until true\n    }}\n");
+    let an_arm = |name: &str, lines: &str, gives: &str, other: &str| {
+        format!("    {name} = match c {{\n        true => {{\n{lines}            yield {gives}\n        }}\n        false => yield {other}\n    }}\n")
+    };
+    let names = a_loop("        q = rec\n", "q");
+    let constant = an_arm("y", "            q = 1.5\n", "q", "l");
+    let of_the_name = an_arm("o", "            z = core.neg(1.0)\n", "z", "0.0");
+    let in_two_arms = "    o = match c {\n        true => {\n            z = core.neg(1.0)\n            yield z\n        }\n        false => {\n            \
+                       z = core.abs(1.0)\n            yield z\n        }\n    }\n";
+    let twice = "    m = core.abs(x)\n    w = m\n    y = core.neg(w)\n    z = m\n";
+    let mut wrong = Vec::new();
+    // What the function holds, the line made a function, the entry, and whether the entry stays.
+    for (case, signature, lines, line, entry, stays) in [
+        // The loop gives the wire of `rec` the name `q`, and the line made a function gives that name to another value.
+        (
+            "a loop gives `rec`",
+            inside,
+            format!("    rec = loop carry s = x {{\n        next s = core.abs(s)\n        until true\n    }}\n{names}{constant}    z = rec\n"),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a node gives `rec`, a `for` names it, and a node reads the constant",
+            inside,
+            format!(
+                "    rec = core.abs(x)\n    l = for i in [1.0, 2.0] {{\n        q = rec\n        d = core.add(i, q)\n        last d\n    }}\n{}    z = rec\n",
+                an_arm("y", "            q = 1.5\n            d = core.neg(q)\n", "d", "l")
+            ),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "an arm names `rec`, and the constant is in a `for`",
+            given,
+            format!(
+                "{}    y = for i in [1.0, 2.0] {{\n        q = 1.5\n        d = core.add(i, q)\n        last d\n    }}\n    z = rec\n",
+                an_arm("l", "            q = rec\n", "q", "0.0")
+            ),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "the constant is in the loop that names `rec`",
+            given,
+            "    l = loop carry s = 0.0 {\n        q = rec\n        d = match c {\n            true => {\n                q = 1.5\n                yield q\n            }\n            \
+             false => yield q\n        }\n        next s = core.add(d, s)\n        until true\n    }\n    y = core.neg(l)\n    z = rec\n"
+                .to_owned(),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "the constant is in the body of the function",
+            given,
+            format!("{names}    q = 1.5\n    y = core.add(l, q)\n    z = rec\n"),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a node of the body of the function has the name too",
+            given,
+            format!("{names}    q = core.neg(x)\n{constant}    z = rec\n"),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a node `z` in the arm of the constant",
+            given,
+            format!("{names}{}    z = rec\n", an_arm("y", "            q = 1.5\n            z = core.neg(1.0)\n", "q", "l")),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        ("a node `z` in another arm", given, format!("{names}{of_the_name}{constant}    z = rec\n"), "q = 1.5", "q -> z", true),
+        (
+            "a node `z` in the loop and one in another arm",
+            given,
+            format!("{}{of_the_name}{constant}    z = rec\n", a_loop("        q = rec\n        z = core.neg(1.0)\n", "q")),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "the second output of a node gives `z`",
+            "(c: bool, xs: [f64]) -> (y: f64, z: error)",
+            format!(
+                "    v, z = array.get(xs, 0)\n    l = loop carry s = 0.0 {{\n        q = z\n        next s = core.add(s, v)\n        until true\n    }}\n{constant}"
+            ),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "an array gives `z`",
+            "(c: bool, rec: f64, x: f64) -> (y: f64, z: [f64])",
+            format!("{names}{constant}    z = [rec, 1.0]\n"),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a line of an arm gives the name to another wire",
+            given,
+            format!("    q = rec\n{}    z = rec\n", an_arm("y", "            q = x\n", "q", "0.0")),
+            "q = x",
+            "q -> z",
+            true,
+        ),
+        (
+            "a line of an arm gives the name to the same wire",
+            given,
+            format!("{names}{}    z = rec\n", an_arm("y", "            q = rec\n", "q", "l")),
+            "q = rec",
+            "q -> z",
+            true,
+        ),
+        // The name is one of the wire that starts at the call now.
+        (
+            "a second name of the output that a node gives",
+            inside,
+            "    z = core.abs(x)\n    w = z\n    y = core.neg(w)\n".to_owned(),
+            "z = core.abs(x)",
+            "w -> z",
+            true,
+        ),
+        // The line that gives `z` is made a function, and `w` stays on the wire of `m`.
+        (
+            "two nodes `z`, and the line of the output",
+            inside,
+            format!("    m = core.abs(x)\n{in_two_arms}    w = m\n    y = core.neg(w)\n    z = m\n"),
+            "z = m",
+            "w -> z",
+            false,
+        ),
+        (
+            "a node `z`, and a name that a loop alone gives",
+            inside,
+            format!("    m = core.abs(x)\n{}{of_the_name}    y = core.neg(l)\n    z = m\n", a_loop("        w = m\n", "w")),
+            "z = m",
+            "w -> z",
+            false,
+        ),
+        // `w` stays on the wire that starts at the call now, and `z` on that of `m`.
+        (
+            "the line between the name and the value",
+            inside,
+            "    m = core.abs(x)\n    k = m\n    w = k\n    y = core.neg(w)\n    z = m\n".to_owned(),
+            "k = m",
+            "w -> z",
+            false,
+        ),
+        (
+            "an array gives `z`, by the place of the value",
+            "(c: bool, rec: f64, x: f64) -> (y: f64, z: [f64])",
+            format!("{names}{constant}    z = [rec, 1.0]\n"),
+            "q = 1.5",
+            "q -> z.0",
+            true,
+        ),
+        // Controls.
+        (
+            "the array that gives `z`, by the place of the value",
+            "(c: bool, rec: f64, x: f64) -> (y: f64, z: [f64])",
+            format!("{names}{constant}    z = [rec, 1.0]\n"),
+            "z = [rec, 1.0]",
+            "q -> z.0",
+            false,
+        ),
+        // The name that the body of the function reads goes first.
+        (
+            "the line of the body that gives the name, which a loop gives too",
+            inside,
+            format!("    m = core.abs(x)\n{}    w = m\n    y = core.neg(w)\n    z = m\n", a_loop("        w = m\n", "w")),
+            "w = m",
+            "w -> z",
+            false,
+        ),
+        // The entry ends at the node, which reads the value by the name.
+        (
+            "a node `z` that reads the value by the name, and the line of the output",
+            inside,
+            format!("    m = core.abs(x)\n    w = m\n{}    y = core.neg(w)\n    z = m\n", of_the_name.replace("1.0", "w")),
+            "z = m",
+            "w -> z",
+            true,
+        ),
+        (
+            "one of two nodes `z` reads the value by the name, and the line of the output",
+            inside,
+            format!("    m = core.abs(x)\n    w = m\n{}    y = core.neg(w)\n    z = m\n", in_two_arms.replace("core.neg(1.0)", "core.neg(w)")),
+            "z = m",
+            "w -> z",
+            true,
+        ),
+        (
+            "the body of the function gives the name to the wire too",
+            given,
+            format!("{names}    q = rec\n{constant}    z = rec\n"),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        ("the line of the output reads the name", given, format!("{names}    q = rec\n{constant}    z = q\n"), "q = 1.5", "q -> z", true),
+        (
+            "another name of the wire",
+            given,
+            format!("{}{constant}    z = rec\n", a_loop("        q = rec\n        w = q\n", "w")),
+            "q = 1.5",
+            "w -> z",
+            true,
+        ),
+        (
+            "a node `z` beside the name",
+            given,
+            format!("{}{constant}    z = rec\n", a_loop("        q = rec\n        z = core.neg(1.0)\n", "q")),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a node `z` that reads the value by the name",
+            given,
+            format!("{}{constant}    z = rec\n", a_loop("        q = rec\n        z = core.neg(q)\n", "q")),
+            "q = 1.5",
+            "q -> z",
+            true,
+        ),
+        (
+            "a second name of the output that a node gives, beside a node of its name",
+            inside,
+            format!("{of_the_name}    z = core.abs(x)\n    w = z\n    y = core.neg(w)\n"),
+            "z = core.abs(x)",
+            "w -> z",
+            true,
+        ),
+        (
+            "a second name of the output that a line gives",
+            inside,
+            format!("    m = core.abs(x)\n{of_the_name}    z = m\n    w = z\n    y = core.neg(w)\n"),
+            "z = m",
+            "w -> z",
+            true,
+        ),
+        ("the node that gives the value", inside, twice.to_owned(), "m = core.abs(x)", "w -> z", true),
+        ("the line that gives the name", inside, twice.to_owned(), "w = m", "w -> z", false),
+        (
+            "the only line that gives the name, in an arm",
+            given,
+            format!("{}    z = rec\n", an_arm("y", "            q = rec\n", "q", "0.0")),
+            "q = rec",
+            "q -> z",
+            false,
+        ),
+    ] {
+        let uses = if lines.contains("array.") { "use array\nuse core" } else { "use core" };
+        let route = format!("    wire {entry} via (304, 416)");
+        let program = format!("labcraft 1\n\n{uses}\n\nfn h{signature} {{\n{lines}}}\n\nlayout {{\n{route}\n}}\n");
+        let (mut session, memory) = session();
+        memory.put("/p/h.lcf", program.as_str());
+        let before = found_in(&mut session, "h.lcf");
+        let result = session.execute("function.extract", &json!({ "file": "h.lcf", "nodes": [at_line(&program, line)], "name": "made" }));
+        let refused = result.err();
+        let after = [found_in(&mut session, "h.lcf"), found_in(&mut session, "made.lcf")].concat();
+        let (caller, made) = (text(&memory, "/p/h.lcf"), text(&memory, "/p/made.lcf"));
+        let routes: Vec<&str> = caller.lines().filter(|line| line.starts_with("    wire ")).collect();
+        let expected = if stays { vec![route.as_str()] } else { Vec::new() };
+        let canonical = is_canonical(&program);
+        if refused.is_some() || !canonical || !before.is_empty() || !after.is_empty() || routes != expected || made.contains("    wire ") {
+            wrong.push(format!(
+                "=== {case}: refused {refused:?}, canonical {canonical}, before {before:?}, after {after:?}, expected {expected:?}\n{caller}\n{made}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 32 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Commands.md 9.6: the route of a wire inside a structure stays as it is written, whether the structure is beside the nodes surrounded or among
+/// them, and the node `a` surrounded is not the `a` of the arm of `m` (R-3). Among the nodes, a route goes "when its entry names the wire by another
+/// name than the one that is read", as `wire a -> m` where the arm yields `b`.
+#[test]
+fn a_structure_leaves_the_route_inside_another_that_holds_a_value_of_the_name_of_its_node() {
+    let route = "a -> m via (120, 48)";
+    let mut wrong = Vec::new();
+    for (read, nodes, kept) in [
+        ("b", &["d"][..], &[route][..]),
+        ("b", &["d", "m"], &[]),
+        // Controls: the arm yields the value by the name of the entry.
+        ("a", &["d"], &[route]),
+        ("a", &["d", "m"], &[route]),
+    ] {
+        let program = format!(
+            "labcraft 1\n\nuse core\n\nfn f(c: bool, x: f64) -> (y: f64) {{\n    a = core.abs(x)\n    d = core.neg(a)\n    m = match c {{\n        true => {{\n            \
+             a = core.abs(1.0)\n            b = a\n            yield {read}\n        }}\n        false => yield 0.0\n    }}\n    y = x\n}}\n"
+        );
+        let nodes: Vec<String> = std::iter::once(at_line(&program, "a = core.abs(x)")).chain(nodes.iter().map(|node| (*node).to_owned())).collect();
+        let params = json!({ "file": "f.lcf", "nodes": nodes, "kind": "for", "over": "0..3" });
+        let found = routes_after(&program, &[route], "structure.surround", params);
+        let canonical = is_canonical(&program);
+        if !canonical || found != (Vec::new(), wire_lines(kept), Vec::new()) {
+            wrong.push(format!("=== `yield {read}`, {nodes:?}: canonical {canonical}, {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 4 rows\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Commands.md 9.6: "the route of a wire that now crosses the edge of the frame goes". The line `y = m` in a new `match`, the output `y` takes the
+/// wire of that `match`, and `w` names that of `m`: `wire w -> y` names no wire, whether or not a node of an arm is named `y` too.
+/// Where `w` still names a wire that goes to a `y`, the entry stays.
+#[test]
+fn a_route_by_a_second_name_goes_when_the_line_that_gives_the_output_is_surrounded() {
+    let beside_a_node = beside_a_second_name_of_an_output("y");
+    // The arm reads `w`, so the entry names the wire into its node `y` once the output takes another wire.
+    let read_by_the_node = beside_a_node.replace("y = core.neg(1.0)", "y = core.neg(w)");
+    // `w` is a second name of the output.
+    let of_the_output =
+        beside_a_node.replace("    w = m\n    q = core.neg(w)\n", "").replace("    y = m\n", "    y = m\n    w = y\n    q = core.neg(w)\n");
+    // The structure gives the output under the name `y`, which reads the input (R-2), no value of the line surrounded.
+    let by_its_name = beside_a_node.replace("wire w -> y", "wire y -> y").replace("x: f64) ->", "x: f64, y: f64) ->");
+    let mut wrong = Vec::new();
+    for (case, program, stays) in [
+        ("the name of the output, which an input has too", by_its_name, true),
+        ("a node `y` in an arm", beside_a_node, false),
+        ("no such node", beside_a_second_name_of_an_output("a"), false),
+        ("a node `y` that reads the value by the name", read_by_the_node, true),
+        ("a second name of the output", of_the_output, true),
+    ] {
+        let (mut session, memory) = session();
+        memory.put("/p/h.lcf", program.as_str());
+        let (canonical, before) = (is_canonical(&program), found_in(&mut session, "h.lcf"));
+        let nodes = [at_line(&program, "y = m")];
+        ok(&mut session, "structure.surround", json!({ "file": "h.lcf", "nodes": nodes, "kind": "match", "selector": "c" }));
+        let after = text(&memory, "/p/h.lcf");
+        let route = program.lines().find(|line| line.starts_with("    wire ")).unwrap_or_default();
+        if !canonical || !before.is_empty() || after.lines().any(|line| line == route) != stays {
+            wrong.push(format!("=== {case}: canonical {canonical}, before {before:?}\n{after}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 5 rows\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// A constant that stays outside enters the new function by a wire, so the array that names it has no size there (spec 11).
@@ -4791,6 +5732,7 @@ fn the_route_to_an_output_goes_with_the_line_that_gives_it() {
     let read_back = second_output.replace("    y = match", "    w = e\n    y = match");
     let of_an_input = "use core\nuse time\n\nfn h(e1: error, c: bool) -> (y: f64, e1: error, e2: error) {\n    e1 = time.wait(1 ms, err: e1)\n    y = match c {\n        true => {\n            e2 = core.abs(1.0)\n            yield e2\n        }\n        false => yield 0.0\n    }\n    e2 = e1\n}\n";
     let of_a_node = "use core\n\nfn h(x: f64, c: bool) -> (y: f64, z: f64) {\n    m = core.abs(x)\n    z = match c {\n        true => {\n            y = core.neg(x)\n            yield y\n        }\n        false => yield 0.0\n    }\n    y = m\n}\n";
+    let by_a_second_name = of_a_node.replace("    z = match", "    w = m\n    z = match");
     let of_a_structure = "use time\n\nfn h(e: error) -> (y: f64, e: error) {\n    y, e = handle e {\n        ok => {\n            e = time.wait(1 ms)\n            yield (1.0, e)\n        }\n        _(other) => yield (0.0, other)\n    }\n}\n";
     let of_an_error = "use time\n\nfn h(e0: error, c: bool) -> (y: f64, e: error) {\n    e = time.wait(1 ms, err: e0)\n    w = e\n    y = match c {\n        true => {\n            e = time.wait(2 ms, err: w)\n            s = handle e {\n                ok => yield 1.0\n                _(other) => yield 2.0\n            }\n            yield s\n        }\n        false => yield 0.0\n    }\n}\n";
     let by_an_input_name = "use core\n\nfn h(go: f64, v: f64, c: bool) -> (y: f64, v: f64, go: f64) {\n    y = match c {\n        true => {\n            go = core.abs(1.0)\n            yield go\n        }\n        false => yield 0.0\n    }\n    v = v\n    go = v\n}\n";
@@ -4804,6 +5746,7 @@ fn the_route_to_an_output_goes_with_the_line_that_gives_it() {
         ("a line that reads a node, with the arm", of_a_node, &["m -> y", "x -> y"], json!(["m", "z", "@14"]), &[], &["m -> y", "x -> y"]),
         ("the second output of a structure", of_a_structure, &["e -> e"], json!(["y"]), &[], &["err -> err"]),
         ("an error that the nodes read too", of_an_error, &["e -> e", "w -> e.err"], json!(["@6", "w", "y"]), &[], &["e -> err", "w -> e.err"]),
+        ("a second name of it, with the arm", by_a_second_name.as_str(), &["w -> y"], json!(["m", "w", "z", "@15"]), &[], &["w -> y"]),
         // `w = e`, which stays, still gives that name to the wire, from the call now.
         ("a second name that stays", read_back.as_str(), &["w -> e"], json!(["v"]), &["w -> e"], &[]),
         ("a line that stays", by_an_input_name, &["go -> v"], json!(["@8"]), &["go -> v"], &[]),

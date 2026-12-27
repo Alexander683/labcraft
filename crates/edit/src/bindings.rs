@@ -68,9 +68,17 @@ impl Bindings {
     /// The wire of each value, named by the first of its values: a line `x = y` puts `x` on the wire of `y`, and `k = step.low` gives a
     /// value of its own. Each link is followed once, so a long chain costs its length, and a cycle, in a file under repair, ends.
     pub fn wires(&self, function: &Function) -> HashMap<usize, usize> {
+        self.wires_without(function, &|_| false)
+    }
+
+    /// [`Bindings::wires`], where a line that `is_gone` takes gives no second name: each of its values has a wire of its own.
+    fn wires_without(&self, function: &Function, is_gone: &dyn Fn(&Loc) -> bool) -> HashMap<usize, usize> {
         let mut links: HashMap<usize, Vec<usize>> = HashMap::new();
         for (id, value) in self.values.iter().enumerate() {
             let Bound::Line(loc, _) = &value.bound else { continue };
+            if is_gone(loc) {
+                continue;
+            }
             let Some(statement) = scope::statement(function, loc) else { continue };
             if let StatementKind::Binding { targets, value: Rhs::Operand(Operand::Path(path)) } = &statement.kind
                 && matches!(targets.as_ref(), [Target::Name(..)])
@@ -197,7 +205,7 @@ fn names_read(edit: &Edit, statement: &Statement, loc: &Loc) -> Vec<Read> {
 /// Where the wire that `slot` of the statement at `loc` reads ends, when it ends at a structure from inside (spec 11): the structure, which
 /// of its bodies holds the wire, and the carry of a `next`, by which an entry can name that end. None for a wire that ends at a node of its
 /// own body.
-pub(crate) fn end_inside(function: &Function, statement: &Statement, loc: &Loc, slot: Slot) -> Option<(Id, usize, Option<Name>)> {
+fn end_inside(function: &Function, statement: &Statement, loc: &Loc, slot: Slot) -> Option<(Id, usize, Option<Name>)> {
     let next = match &statement.kind {
         StatementKind::Binding { targets, .. } if slot == Slot::Value => targets.iter().find_map(|target| match target {
             Target::Next(_, carry) => Some(*carry),
@@ -214,6 +222,95 @@ pub(crate) fn end_inside(function: &Function, statement: &Statement, loc: &Loc, 
     let (last, around) = loc.body.split_last()?;
     let holder = scope::body(function, around)?.statements.get(last.stmt)?;
     Some((holder.id, last.sub, next))
+}
+
+/// Where the wire of an entry ends at a structure from inside.
+#[derive(Clone, Copy)]
+pub(crate) struct InsideEnd {
+    /// The value that the entry names, by its index among those of the function.
+    pub value: usize,
+    /// Which body of the structure holds the wire.
+    pub sub: usize,
+    /// Whether the end reads the wire by the name that the entry gives it, not by another name of the wire ([`Bindings::wires`]).
+    pub by_its_name: bool,
+}
+
+/// A structure, the name where an entry starts, and the input that the entry names after the structure, which only a `next` has.
+type AtStructure = (Id, Name, Option<Name>);
+
+/// The wires that end at a structure from inside ([`end_inside`]), for the entries that name them: the points of such a wire are in the frame of
+/// the structure (spec 11).
+#[derive(Default)]
+pub(crate) struct InsideEnds {
+    /// At first for the names that the ends read, then for each other name asked about.
+    found: RefCell<HashMap<AtStructure, Option<InsideEnd>>>,
+    /// By the structure and the input, the wires that end there, each with the first of the bodies that hold it.
+    ends: HashMap<(Id, Option<Name>), HashMap<usize, usize>>,
+    /// The wires of each name, each with the value of that name that an entry names there: whether it goes after the others, and its index.
+    named: HashMap<Name, HashMap<usize, (bool, usize)>>,
+}
+
+impl InsideEnds {
+    /// `wires`: [`Bindings::wires`]. Several values of one name can reach the ends of one structure, and an entry has one of them. For a name that
+    /// an end reads, that is the last value read there that `goes_first` takes, else the first one read. For another name, it is the
+    /// first of the values of that name on a wire that ends there that `goes_first` takes, else the first of them.
+    pub fn of(function: &Function, bindings: &Bindings, wires: &HashMap<usize, usize>, goes_first: impl Fn(usize) -> bool) -> InsideEnds {
+        let mut found: HashMap<AtStructure, Option<InsideEnd>> = HashMap::new();
+        let mut ends: HashMap<(Id, Option<Name>), HashMap<usize, usize>> = HashMap::new();
+        let mut names = Vec::new();
+        for loc in scope::all(function) {
+            let Some(statement) = scope::statement(function, &loc) else { continue };
+            for (slot, seen_in) in slots(statement, &loc) {
+                let Some((structure, sub, next)) = end_inside(function, statement, &loc, slot) else { continue };
+                if let Some(read) = operand(statement, slot) {
+                    read_names(read, false, &mut names);
+                }
+                for name in names.drain(..) {
+                    let Some(value) = bindings.read(name, &seen_in) else { continue };
+                    let end = InsideEnd { value, sub, by_its_name: true };
+                    for input in [None, next] {
+                        let known = found.entry((structure, name, input)).or_insert(Some(end));
+                        if goes_first(value) {
+                            *known = Some(end);
+                        }
+                        if let Some(wire) = wires.get(&value) {
+                            ends.entry((structure, input)).or_default().entry(*wire).or_insert(sub);
+                        }
+                    }
+                }
+            }
+        }
+        let mut named: HashMap<Name, HashMap<usize, (bool, usize)>> = HashMap::new();
+        for (id, value) in bindings.values.iter().enumerate() {
+            let Some(wire) = wires.get(&id) else { continue };
+            let rank = (!goes_first(id), id);
+            named.entry(value.name).or_default().entry(*wire).and_modify(|first| *first = rank.min(*first)).or_insert(rank);
+        }
+        InsideEnds { found: RefCell::new(found), ends, named }
+    }
+
+    /// Where the wire of the entry `from -> to` ends when it ends at `structure` from inside. None for an entry that numbers its input: no such
+    /// end has a number.
+    pub fn end(&self, structure: Id, from: &TerminalRef, to: &TerminalRef) -> Option<InsideEnd> {
+        let input = match to.terminal {
+            None => None,
+            Some(terminal) => Some(terminal.name()?),
+        };
+        if from.node.is_label {
+            return None;
+        }
+        let name = from.node.name;
+        *self.found.borrow_mut().entry((structure, name, input)).or_insert_with(|| self.by_the_wire(structure, name, input))
+    }
+
+    /// [`InsideEnds::end`] for a name that no end of the structure reads: another one of a wire that ends there.
+    fn by_the_wire(&self, structure: Id, name: Name, input: Option<Name>) -> Option<InsideEnd> {
+        let (ends, wires) = (self.ends.get(&(structure, input))?, self.named.get(&name)?);
+        // Through the shorter list, as in `OutputWires::ends_at`. The least of them counts, whatever the order of the two maps.
+        let end = |wire: &usize| Some((*wires.get(wire)?, *ends.get(wire)?));
+        let first = if ends.len() < wires.len() { ends.keys().filter_map(end).min() } else { wires.keys().filter_map(end).min() };
+        first.map(|((_, value), sub)| InsideEnd { value, sub, by_its_name: false })
+    }
 }
 
 /// How many places of the file [`names_read`] and [`labels_read`] pass in a statement: its targets, the values that it reads, the elements of
@@ -342,8 +439,9 @@ struct Found {
 
 /// What an output takes.
 struct Given {
-    /// The line that gives it.
+    /// The line that gives it, and its value, by its index among those of the function.
     line: Loc,
+    value: usize,
     /// What that line reads, or the output itself when a node gives it.
     sources: Sources,
     /// Whether its line is an array, whose elements an entry can number.
@@ -363,6 +461,20 @@ impl Sources {
         read_names(operand, false, &mut read);
         let values = read.iter().filter_map(|name| bindings.read(*name, seen_in));
         Sources { wires: values.filter_map(|value| wires.get(&value).copied()).collect(), names: read.into_iter().collect() }
+    }
+
+    /// What the line at `loc` gives the output whose value is `id`: what the line reads, or the output itself when a node gives it, also when an
+    /// input has its name (R-2). With whether the line is an array.
+    fn of_an_output(function: &Function, loc: &Loc, id: usize, bindings: &Bindings, wires: &HashMap<usize, usize>) -> (Sources, bool) {
+        match scope::statement(function, loc).map(|line| &line.kind) {
+            Some(StatementKind::Binding { value: Rhs::Operand(operand), .. }) => {
+                (Sources::of(operand, &loc.body, bindings, wires), matches!(operand, Operand::Array(..)))
+            }
+            _ => {
+                let names = bindings.values.get(id).map(|value| value.name).into_iter().collect();
+                (Sources { wires: wires.get(&id).copied().into_iter().collect(), names }, false)
+            }
+        }
     }
 }
 
@@ -502,10 +614,7 @@ impl<'e> OutputWires<'e> {
         let found = self.found();
         let Some(given) = found.given.get(&output) else { return Some(place.is_none() && value == output) };
         let mut elements = self.elements.borrow_mut();
-        let sources: &Sources = match place {
-            None => &given.sources,
-            Some(place) => elements.entry((output, place)).or_insert_with(|| self.element(found, &given.line, place)),
-        };
+        let sources = self.sources_at(&mut elements, given, output, place);
         if sources.names.contains(&value) {
             return Some(true);
         }
@@ -514,15 +623,24 @@ impl<'e> OutputWires<'e> {
         (place.is_some() || !on_the_wire).then_some(on_the_wire)
     }
 
-    /// What the element at `place` of the array at `line` reads, with the arrays in it; nothing for another line, and past its elements.
-    fn element(&self, found: &Found, line: &Loc, place: u32) -> Sources {
+    /// What the output `output` takes, or the element of its array at `place`, which is read once for all the entries: `elements` is
+    /// [`OutputWires::elements`].
+    fn sources_at<'s>(&self, elements: &'s mut HashMap<(Name, u32), Sources>, given: &'s Given, output: Name, place: Option<u32>) -> &'s Sources {
+        let Some(place) = place else { return &given.sources };
+        let found = self.found();
+        elements.entry((output, place)).or_insert_with(|| self.element(found, &given.line, place, &found.wires))
+    }
+
+    /// What the element at `place` of the array at `line` reads, with the arrays in it; nothing for another line, and past its elements. `wires`:
+    /// the wires of the values, as [`Bindings::wires`] gives them.
+    fn element(&self, found: &Found, line: &Loc, place: u32, wires: &HashMap<usize, usize>) -> Sources {
         let Some(StatementKind::Binding { value: Rhs::Operand(Operand::Array(_, values)), .. }) =
             scope::statement(self.function, line).map(|line| &line.kind)
         else {
             return Sources::default();
         };
         let element = usize::try_from(place).ok().and_then(|place| values.get(place));
-        element.map(|element| Sources::of(element, &line.body, &found.bindings, &found.wires)).unwrap_or_default()
+        element.map(|element| Sources::of(element, &line.body, &found.bindings, wires)).unwrap_or_default()
     }
 
     /// The line that gives the output `output`, and whether it is an array; none for a name of no output, and for an output that no line gives.
@@ -531,10 +649,35 @@ impl<'e> OutputWires<'e> {
         found.given.get(&output).map(|given| (&given.line, given.array))
     }
 
+    /// The value that the line of the output `output` gives it, by its index among those of the function. A reader of the name does not see that
+    /// value when an input has the name too (R-2).
+    pub fn value_given(&self, output: Name) -> Option<usize> {
+        let found = self.outputs.contains(&output).then(|| self.found())?;
+        found.given.get(&output).map(|given| given.value)
+    }
+
     /// Whether the value `id`, by its index among those of the function, is on a wire that the output `output` takes.
     pub fn is_taken(&self, id: usize, output: Name) -> bool {
         let found = self.found();
         found.given.get(&output).zip(found.wires.get(&id)).is_some_and(|(given, wire)| given.sources.wires.contains(wire))
+    }
+
+    /// The wires once a command has put other nodes in the place of the lines that `is_gone` takes, with those inside them: for the entries that
+    /// end at an output.
+    pub fn once_gone<'g>(&self, is_gone: &'g dyn Fn(&Loc) -> bool) -> WiresLeft<'_, 'e, 'g> {
+        let values = &self.found().bindings.values;
+        let wires = self.found().bindings.wires_without(self.function, is_gone);
+        let mut named: HashMap<Name, HashSet<usize>> = HashMap::new();
+        for (id, value) in values.iter().enumerate() {
+            let goes = match &value.bound {
+                Bound::Line(loc, _) | Bound::Head(loc, _) => is_gone(loc),
+                Bound::Input => false,
+            };
+            if !goes {
+                named.entry(value.name).or_default().extend(wires.get(&id));
+            }
+        }
+        WiresLeft { outputs: self, is_gone, wires, named, taken: HashMap::new(), known: HashMap::new() }
     }
 
     /// Pays for the walk of `node` that [`OutputWires::takes`] makes for the first entry whose end depends on what the node reads. False past
@@ -667,6 +810,52 @@ impl<'e> OutputWires<'e> {
             }
             wires
         })
+    }
+}
+
+/// The wires of a function once some of its lines have gone ([`OutputWires::once_gone`]). What takes the place of a line gives each of its values a
+/// wire of its own, under the name that the value had: `check` then reads an entry against these wires (spec 11). What is found for a pair of
+/// names, or for an output, is kept, so that many entries stay near linear.
+pub(crate) struct WiresLeft<'o, 'e, 'g> {
+    outputs: &'o OutputWires<'e>,
+    is_gone: &'g dyn Fn(&Loc) -> bool,
+    wires: HashMap<usize, usize>,
+    /// The wires of the values that stay, by their names.
+    named: HashMap<Name, HashSet<usize>>,
+    /// The wires that each output takes, or the element of its array at a place.
+    taken: HashMap<(Name, Option<u32>), HashSet<usize>>,
+    known: HashMap<ToOutput, Option<bool>>,
+}
+
+impl WiresLeft<'_, '_, '_> {
+    /// Whether the entry `from -> to`, which ends at an output, names the wire of that output by a value that stays. None when no value has the
+    /// name on that wire before the lines go, in a file under repair, or when no line gives the output.
+    pub fn names(&mut self, from: &TerminalRef, to: &TerminalRef) -> Option<bool> {
+        let place = match to.terminal {
+            Some(Terminal::Place(place)) => Some(place),
+            _ => None,
+        };
+        let (value, output) = (from.node.name, to.node.name);
+        if let Some(known) = self.known.get(&(value, output, place)) {
+            return *known;
+        }
+        let (outputs, found) = (self.outputs, self.outputs.found());
+        let known = found.given.get(&output).and_then(|given| {
+            let taken = self.taken.entry((output, place)).or_insert_with(|| match place {
+                // The output starts a wire of its own, which no longer reads what the line read.
+                _ if (self.is_gone)(&given.line) => self.wires.get(&given.value).copied().into_iter().collect(),
+                Some(place) => outputs.element(found, &given.line, place, &self.wires).wires,
+                None => Sources::of_an_output(outputs.function, &given.line, given.value, &found.bindings, &self.wires).0.wires,
+            });
+            let names =
+                |named: &HashMap<Name, HashSet<usize>>, taken: &HashSet<usize>| named.get(&value).is_some_and(|wires| !wires.is_disjoint(taken));
+            let stays = names(&self.named, taken);
+            let mut elements = outputs.elements.borrow_mut();
+            let before = outputs.sources_at(&mut elements, given, output, place);
+            (stays || names(&found.named, &before.wires)).then_some(stays)
+        });
+        self.known.insert((value, output, place), known);
+        known
     }
 }
 
@@ -1027,14 +1216,8 @@ impl Found {
             if !loc.body.is_empty() || !outputs.contains(&value.name) || given.contains_key(&value.name) {
                 continue;
             }
-            let (sources, array) = match scope::statement(function, loc).map(|line| &line.kind) {
-                Some(StatementKind::Binding { value: Rhs::Operand(operand), .. }) => {
-                    (Sources::of(operand, &loc.body, &bindings, &wires), matches!(operand, Operand::Array(..)))
-                }
-                // The output of a node: the value of this line, also when an input has its name (R-2).
-                _ => (Sources { wires: wires.get(&id).copied().into_iter().collect(), names: HashSet::from([value.name]) }, false),
-            };
-            given.insert(value.name, Given { line: loc.clone(), sources, array });
+            let (sources, array) = Sources::of_an_output(function, loc, id, &bindings, &wires);
+            given.insert(value.name, Given { line: loc.clone(), value: id, sources, array });
         }
         let depths = scope::labels(function).into_iter().map(|(label, loc)| (label, loc.body.len()));
         let labels = (bindings.values.len()..).zip(depths).map(|(wire, (label, depth))| (label, (wire, depth))).collect();

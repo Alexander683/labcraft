@@ -13,7 +13,7 @@ use labcraft_graph::{
 };
 use labcraft_types::Name;
 
-use crate::bindings::{Bindings, Namesakes, OutputWires, elements, end_inside};
+use crate::bindings::{Bindings, InsideEnds, Namesakes, OutputWires, WiresLeft, elements};
 use crate::delete::{inside, label_readers};
 use crate::fragment::{self, EntryEnd};
 use crate::frame::{Within, target};
@@ -99,10 +99,6 @@ struct Output {
     chain: bool,
 }
 
-/// For each wire that ends at a structure from inside (spec 11), which body of the structure holds the wire, by its number. The key is the
-/// id of the structure, the value that the wire carries, and the input that the entry of the wire names, which only a `next` has.
-type EndsInside = HashMap<(Id, Name, Option<Name>), usize>;
-
 /// Which nodes surrounded read each wire ([`Bindings::wires`]), and by which name, since lines `x = y` give a wire several (spec 11).
 /// What it holds of a read does not grow with the number of structures around the read.
 #[derive(Default)]
@@ -174,7 +170,15 @@ impl<'a, 'o, 'e> Ends<'a, 'o, 'e> {
         Ends { inside: nodes(inside), outside: nodes(outside), both: None, known: HashMap::new() }
     }
 
-    fn end(&mut self, before: &Before<'a>, outputs: &'o OutputWires<'e>, from: &TerminalRef, to: &TerminalRef) -> End<'a> {
+    /// `left`: the wires once the nodes are in the structure, found for the first entry that needs them.
+    fn end(
+        &mut self,
+        before: &Before<'a>,
+        outputs: &'o OutputWires<'e>,
+        left: &mut Option<WiresLeft<'o, 'e, 'a>>,
+        from: &TerminalRef,
+        to: &TerminalRef,
+    ) -> End<'a> {
         let entry = (from.node.is_label, from.node.name, to.terminal);
         if let Some(known) = self.known.get(&entry) {
             return *known;
@@ -203,7 +207,18 @@ impl<'a, 'o, 'e> Ends<'a, 'o, 'e> {
             None => {
                 let mut inside = self.inside.ends(outputs, from, to);
                 let of_several = self.inside.nodes.len() + self.outside.nodes.len() > 1;
+                let giver_goes = outputs.given_by(to.node.name).is_some_and(|(line, _)| (before.in_selection)(line));
                 match (inside.next(), inside.next()) {
+                    // At the output, whose line is surrounded: the structure gives the output under its name, and another name can be one of the
+                    // wire that the line read, which no longer goes to the output.
+                    (None, _)
+                        if giver_goes
+                            && from.node.name != to.node.name
+                            && self.outside.ends(outputs, from, to).next().is_none()
+                            && left.get_or_insert_with(|| outputs.once_gone(before.in_selection)).names(from, to) == Some(false) =>
+                    {
+                        End::Inside
+                    }
                     // Not inside. The body of the one node outside that reads the name tells which value of that name the entry means.
                     (None, _) => match self.outside.reading(outputs, from) {
                         [node] => End::Node(node),
@@ -230,7 +245,7 @@ struct Before<'a> {
     wires: &'a HashMap<usize, usize>,
     nodes_of: &'a fragment::Index,
     entries_of: &'a fragment::Index,
-    ends_inside: &'a EndsInside,
+    inside_ends: &'a InsideEnds,
     wire_reads: &'a WireReads,
     /// The names of the values and of the labels of the nodes surrounded and of what is in them.
     held_values: &'a HashSet<Name>,
@@ -319,7 +334,7 @@ pub(crate) fn surround(
 
     // What crosses the frame, in one walk of the function: what the nodes surrounded read, and what they make that is read
     // outside them; and what they and the nodes in them name, which the value of an event may not take. For the `wire` entries of
-    // `layout`, when it has some: the body of each wire that ends at a structure from inside, and the reads of each wire.
+    // `layout`, when it has some: the reads of each wire.
     let selected: HashSet<usize> = locs.iter().map(|loc| loc.index).collect();
     let in_selection = |loc: &Loc| {
         loc.body.starts_with(&frame)
@@ -339,7 +354,6 @@ pub(crate) fn surround(
     let mut read_outside: HashSet<Name> = HashSet::new();
     let elements = elements(edit, &function);
     let mut held_values: HashSet<Name> = HashSet::new();
-    let mut ends_inside = EndsInside::new();
     let mut wire_reads = WireReads::default();
     let all = scope::all(&function);
     for (place, loc) in all.iter().enumerate() {
@@ -351,13 +365,6 @@ pub(crate) fn surround(
             let mut names = Vec::new();
             if let Some(operand) = crate::places::operand(statement, slot) {
                 names_in(operand, &mut names);
-            }
-            if routed && let Some((structure, sub, next)) = end_inside(&function, statement, loc, slot) {
-                for name in &names {
-                    for input in [None, next] {
-                        ends_inside.insert((structure, *name, input), sub);
-                    }
-                }
             }
             reads.extend(names.into_iter().map(|name| (name, seen_in.clone())));
         }
@@ -648,13 +655,16 @@ pub(crate) fn surround(
     // The layout: the nodes counted in the new frame, their sizes and the routes between them kept, with the names that the
     // values took inside, the routes that cross the edge gone. No entry changed since the nodes left their frame.
     let inner_names: HashMap<Name, Name> = outputs.iter().map(|output| (output.name, output.inner)).collect();
+    // Every value is marked, so of several values of one name read at the ends of a structure the last one counts, with its body: `check` finds
+    // such an entry ambiguous, and the nodes surrounded give no reason to prefer another.
+    let inside_ends = if routed { InsideEnds::of(&function, &bindings, &wires, |_| true) } else { InsideEnds::default() };
     let before = Before {
         function: &function,
         bindings: &bindings,
         wires: &wires,
         nodes_of: &nodes_of,
         entries_of: &entries_of,
-        ends_inside: &ends_inside,
+        inside_ends: &inside_ends,
         wire_reads: &wire_reads,
         held_values: &held_values,
         frame: &frame,
@@ -1177,7 +1187,7 @@ fn fill(
 /// another name than that of its entry: `wire a -> b` where `b` reads `z`, of a line `z = a`. In a structure outside, that of a value of
 /// the nodes goes. An open wire goes with the node surrounded that gives its value (commands.md 9.11).
 fn rewrite_layout(edit: &mut Edit, judge: &dyn Judge, before: &Before, gone: &HashSet<usize>, corner: Point) -> Result<HashSet<Id>, EditError> {
-    let Before { function, bindings, wires, nodes_of, entries_of, ends_inside, wire_reads, held_values, frame, in_selection, .. } = *before;
+    let Before { function, bindings, wires, nodes_of, entries_of, inside_ends, wire_reads, held_values, frame, in_selection, .. } = *before;
     let surrounded = |loc: &Loc| loc.body == frame && in_selection(loc);
     let is_made = |value: &Value| matches!(&value.bound, Bound::Line(loc, _) if surrounded(loc));
     let inner = |name: Name| before.inner_names.get(&name).copied().unwrap_or(name);
@@ -1186,6 +1196,7 @@ fn rewrite_layout(edit: &mut Edit, judge: &dyn Judge, before: &Before, gone: &Ha
     let Some(mut layout) = edit.file.layout.take() else { return Ok(held) };
     let outputs = OutputWires::of(edit, judge, function, &layout.items);
     let mut ends: HashMap<(bool, Name), Ends> = HashMap::new();
+    let mut left = None;
     let mut kept = Vec::with_capacity(layout.items.len());
     for (index, mut item) in std::mem::take(&mut layout.items).into_iter().enumerate() {
         if gone.contains(&index) {
@@ -1207,21 +1218,20 @@ fn rewrite_layout(edit: &mut Edit, judge: &dyn Judge, before: &Before, gone: &Ha
             }
             LayoutKind::Wire { from, to, .. } => {
                 let name = (to.node.is_label, to.node.name);
-                let node = match ends.entry(name).or_insert_with(|| Ends::of(before, name)).end(before, &outputs, from, to) {
+                let node = match ends.entry(name).or_insert_with(|| Ends::of(before, name)).end(before, &outputs, &mut left, from, to) {
                     End::Node(node) => Some(node),
                     End::Elsewhere => None,
                     End::Inside => continue,
                 };
                 // The body that holds the wire: that of its label, else of its one end, else of the function.
                 let label = fragment::named_by(nodes_of, &from.node).filter(|_| from.node.is_label);
-                let input = to.terminal.map_or(Some(None), |terminal| terminal.name().map(Some));
                 let id = node.and_then(|loc| scope::statement(function, loc)).map(|statement| statement.id);
-                let sub = id.zip(input).and_then(|(id, input)| ends_inside.get(&(id, from.node.name, input)));
-                let inside_node = node.zip(sub).map(|(loc, sub)| loc.sub(*sub));
+                let inside_end = id.and_then(|id| inside_ends.end(id, from, to));
+                let inside_node = node.zip(inside_end).map(|(loc, end)| loc.sub(end.sub));
                 let body = label.map(|loc| &loc.body).or(inside_node.as_ref()).or(node.map(|loc| &loc.body)).map_or(&[][..], Vec::as_slice);
                 let start = from.node.name;
-                // The value that the name of the wire reads in that body (R-3).
-                let value = bindings.read(start, body).filter(|_| !from.node.is_label);
+                // The value that the name of the wire reads in that body (R-3), or that gives this name to the wire of an end inside.
+                let value = inside_end.map(|end| end.value).or_else(|| bindings.read(start, body)).filter(|_| !from.node.is_label);
                 let from_inside = match (label, value.and_then(|id| bindings.values.get(id))) {
                     (Some(label), _) => surrounded(label),
                     (None, Some(value)) => is_made(value),
@@ -1237,7 +1247,11 @@ fn rewrite_layout(edit: &mut Edit, judge: &dyn Judge, before: &Before, gone: &Ha
                     if (in_frame && !from_inside) || (label.is_none() && value.is_none()) {
                         continue;
                     }
-                    let input = input.flatten();
+                    // An end of the node that reads the wire by another name.
+                    if inside_end.is_some_and(|end| !end.by_its_name) {
+                        continue;
+                    }
+                    let input = to.terminal.and_then(Terminal::name);
                     let crossing = input.filter(|name| scope::statement(function, node).is_some_and(|line| enters_by_its_name(line, *name)));
                     if let Some(wire) = value.and_then(|id| wires.get(&id)) {
                         let has = |name: Option<Name>, waits: bool| id.is_some_and(|id| wire_reads.has(id, *wire, name, waits));

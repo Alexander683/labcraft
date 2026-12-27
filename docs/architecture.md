@@ -2270,7 +2270,8 @@ pub struct CanvasResponse { pub intents: Vec<Intent>, pub gesture: Option<Gestur
   the function `clipboard` made of the statements selected, the values and labels read from outside taken out as
   `node.delete` takes them (9.1), a `node … at` entry for each node that has a name (its entry, or where the drawing
   places it), the `wire` entries between them (an order wire from a label too), and the `use` lines whose library the
-  text names; the paste reads the text into the names of the file, takes out what the fragment reads without binding it
+  text names; a line that gives an output takes a suffix there when an arm of the copy waits on the input of its name (R-2);
+  the paste reads the text into the names of the file, takes out what the fragment reads without binding it
   where it reads it (R-3), gives a suffix to each name of a line and each label already taken in the function, and to each
   value, bound by a line or by the head of a structure, whose name R-1 refuses to it (a library, a type, an element), free of
   every name of the fragment (N-14), in one pass, moves its `node` and `wire` entries so that the top-left corner of its
@@ -2297,9 +2298,13 @@ pub struct CanvasResponse { pub intents: Vec<Intent>, pub gesture: Option<Gestur
   take them for entries that end elsewhere. The walk of a node that alone has the name of an output is paid from that budget
   too, and past it the entry goes with the node (`end_of`, `fragment.rs`). So a copy, a paste and a label stay near linear in
   the size of the file. What a node reads, and the value that a `wire` entry carries, are asked of the values
-  (`Bindings::read`, R-3). A name decides only where the reader sees no value of it, or where a line `v = w` that goes gave a
-  wire that name; in a copy, it also picks the entries that the text written is asked about. One list of what the nodes read
-  from outside gives the holes of a copy and the inputs of `function.extract`, which shares `clip` with the copy. The text
+  (`Bindings::read`, R-3), but for two questions, which are asked of the wire, since any of its names can be in the entry:
+  whether the wire ends at a structure from inside (`InsideEnds`, `bindings.rs`), and whether a value that stays still names
+  the wire that an output takes once the nodes have gone (`WiresLeft`): when none does, `function.extract` takes the route
+  to that output away. The text of a name decides in two cases only: where the reader sees no value of the name, and where a
+  line `v = w` that goes gave a wire that name and the entry ends at a node; in a copy, it also picks the entries that the
+  text written is asked about. One list of what the nodes read from outside gives the holes of a copy and the inputs of
+  `function.extract`, which shares `clip` with the copy. The text
   written is asked whether a wire is left for an entry (`Namesakes::designated`): by a copy and a paste, for an entry whose
   value is not one that they bind where its reader sees the name; by `node.reframe`, for an entry whose end has the name of a
   structure around the frame that the nodes leave or the one that takes them, with the node where the entry ends now

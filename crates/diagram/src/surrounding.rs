@@ -10,10 +10,10 @@ use labcraft_format::fresh;
 use crate::Family;
 use crate::graph::StructureKind;
 use crate::place::{TerminalLabel, body_header, body_top, label_zone};
-use crate::reframing::{Bound, Source, Spot, lifted, line_reads, reads};
+use crate::reframing::{Names, Source, Ways, inputs, lines};
 use crate::route::channel_width;
 use crate::routing::{Anchor, Routing, Standing};
-use crate::shape::{Drawing, Placed, Shape};
+use crate::shape::{Drawing, Placed, Port, Shape};
 use crate::size;
 use crate::style;
 
@@ -261,31 +261,38 @@ impl Crossing {
             return Crossing { entering: Vec::new(), leaving: Vec::new() };
         }
         let held: HashSet<usize> = nodes.iter().copied().collect();
-        let at = |placed: usize| drawing.placed.get(placed).map_or(0, |found| found.body);
-        let spot = |port: usize| {
-            let port = drawing.ports.get(port)?;
-            Some(Spot { body: port.body, node: port.placed.filter(|_| !port.frame) })
-        };
-        let holds = |spot: Spot| lifted(drawing, &at, spot, body).is_some_and(|node| held.contains(&node));
-        let bound = Bound::of(drawing);
-        let by_ports = reads(drawing, &bound).into_iter().filter(|read| !read.order).filter_map(|read| {
-            let reader = drawing.ports.get(read.reader)?;
-            Some((read.source, reader.value.as_str(), spot(read.reader)?))
-        });
-        // The line of a second name (`k = x`) reads a value too, with no port: `x` leaves a structure around its node, or enters one
-        // around the structure that holds the line.
-        let by_lines = line_reads(drawing, &bound).into_iter().map(|line| (line.source, line.value, Spot { body: line.body, node: None }));
-        let (mut entering, mut leaving) = (BTreeSet::new(), BTreeSet::new());
-        for (source, name, to) in by_ports.chain(by_lines) {
-            let from = match source {
-                Source::Port(source) => spot(source),
-                Source::Line(line) => Some(Spot { body: line, node: None }),
-                Source::Node(_) => None,
+        let ways = Ways::of(drawing);
+        // Whether the new structure would hold what stands in the body `inner`, by its node there: one of `nodes`, or what one of them holds.
+        let holds = |inner: usize, node: Option<usize>| {
+            let node = if inner == body {
+                node
+            } else {
+                let way = ways.between(inner, body);
+                way.out_of.filter(|_| way.into.is_none())
             };
-            let Some(from) = from else { continue };
-            match (holds(from), holds(to)) {
-                (false, true) => entering.insert((source, name)),
-                (true, false) => leaving.insert((source, name)),
+            node.is_some_and(|node| held.contains(&node))
+        };
+        let of_held = |port: &&Port| !port.frame && !port.input && port.placed.is_some_and(|placed| held.contains(&placed));
+        let made: HashSet<&str> = drawing.ports.iter().filter(of_held).map(|port| port.name.as_str()).collect();
+        let names = Names::of(drawing);
+        let (mut entering, mut leaving) = (BTreeSet::new(), BTreeSet::new());
+        // The line of a second name (`k = x`) reads a value too, with no port: `x` leaves a structure around its node, or enters one around the
+        // structure that holds the line.
+        for read in inputs(drawing).into_iter().chain(lines(drawing)) {
+            let to = holds(read.body, read.node(drawing));
+            // Only a value that the nodes make can leave them.
+            if !to && !made.contains(read.name) {
+                continue;
+            }
+            let Some(source) = names.source(read.body, read.name) else { continue };
+            let from = match source {
+                Source::Port(port) => drawing.ports.get(port).is_some_and(|port| holds(port.body, port.placed.filter(|_| !port.frame))),
+                Source::Line(line) => holds(line, None),
+                Source::Node(_) => continue,
+            };
+            match (from, to) {
+                (false, true) => entering.insert((source, read.name)),
+                (true, false) => leaving.insert((source, read.name)),
                 _ => false,
             };
         }

@@ -190,6 +190,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 opening: opening(terminal, settled_family),
                 enlarges: terminal.constant.as_ref().is_some_and(|constant| constant.form.enlarges()),
                 holds,
+                in_parts: terminal.seldom().in_parts.clone(),
                 value,
                 group,
                 style: style(terminal.family, node.body),
@@ -252,6 +253,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 enlarges: false,
                 holds: Holds::Nothing,
                 value: bound.unwrap_or_default(),
+                in_parts: Vec::new(),
                 group,
                 style: style(terminal.family, node.body),
                 arm: String::new(),
@@ -303,6 +305,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 enlarges: false,
                 holds: Holds::Nothing,
                 value: String::new(),
+                in_parts: Vec::new(),
                 group: None,
                 style: style(graph::Family::ORDER, node.body),
                 arm: String::new(),
@@ -460,6 +463,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     },
                     enlarges: false,
                     holds,
+                    in_parts: terminal.terminal.seldom().in_parts.clone(),
                     value,
                     // A notch has the wire of the value that it shows, where that value starts; not a field (`s.low`), whose wire is of all `s`.
                     group: match terminal.shows {
@@ -897,21 +901,15 @@ pub fn constant_wiring(drawing: &Drawing, from: usize) -> Vec<Option<Verdict>> {
 
 /// The values of a drawing that a name gives in each body: the ports where a wire starts, notches left out, by body and
 /// name. The names of the lines that draw no node have no port: [`Values::made_by`] and [`Values::hides`] ask the drawing for them.
-pub(crate) struct Values<'a> {
+struct Values<'a> {
     drawing: &'a Drawing,
     by_name: HashMap<(usize, &'a str), Vec<&'a Port>>,
 }
 
 impl<'a> Values<'a> {
     fn of(drawing: &'a Drawing) -> Values<'a> {
-        Values::except(drawing, &|_| false)
-    }
-
-    /// The values of the drawing but those of the ports that `left_out` takes out. The names of the lines that draw no node stay: those
-    /// lines stay when nodes move.
-    pub(crate) fn except(drawing: &'a Drawing, left_out: &dyn Fn(&Port) -> bool) -> Values<'a> {
         let mut by_name: HashMap<(usize, &str), Vec<&Port>> = HashMap::new();
-        for port in drawing.ports.iter().filter(|port| !port.input && !port.notch && !port.name.is_empty() && !left_out(port)) {
+        for port in drawing.ports.iter().filter(|port| !port.input && !port.notch && !port.name.is_empty()) {
             by_name.entry((port.body, port.name.as_str())).or_default().push(port);
         }
         Values { drawing, by_name }
@@ -1050,7 +1048,7 @@ impl Port {
 
 /// A value the reader cannot see: of another arm or structure (commands.md 6.7). Otherwise the loops that the wire leaves,
 /// from the inside out, each of which takes the value out (`through`); none for a value that the reader sees.
-pub(crate) fn out_of_scope(drawing: &Drawing, values: &Values<'_>, source: &Port, target: &Port) -> Result<Vec<usize>, Refusal> {
+fn out_of_scope(drawing: &Drawing, values: &Values<'_>, source: &Port, target: &Port) -> Result<Vec<usize>, Refusal> {
     let chain = |body: usize| chain(drawing, body);
     let value = &source.name;
     let of_target = chain(target.body);
@@ -1095,17 +1093,29 @@ pub(crate) fn out_of_scope(drawing: &Drawing, values: &Values<'_>, source: &Port
 }
 
 /// A body and those around it, from the inside out, up to the body of the function.
+pub(crate) fn outward(drawing: &Drawing, body: usize) -> impl Iterator<Item = usize> {
+    // No more than there are bodies, for the bodies of a drawing that hold one another, which no file gives.
+    std::iter::successors(Some(body), |&at| around(drawing, at)).take(drawing.bodies.len())
+}
+
+/// [`outward`], kept.
 pub(crate) fn chain(drawing: &Drawing, body: usize) -> Vec<usize> {
-    let mut bodies = vec![body];
-    let mut at = body;
-    while let Some(owner) = drawing.bodies.get(at).and_then(|found| found.owner)
-        && let Some(node) = drawing.placed.get(owner)
-        && !bodies.contains(&node.body)
-    {
-        bodies.push(node.body);
-        at = node.body;
-    }
-    bodies
+    outward(drawing, body).collect()
+}
+
+/// The body that holds the structure of `body`; none for the body of the function.
+pub(crate) fn around(drawing: &Drawing, body: usize) -> Option<usize> {
+    #[cfg(test)]
+    BODIES_LEFT.with(|count| count.set(count.get() + 1));
+    drawing.placed.get(drawing.bodies.get(body)?.owner?).map(|structure| structure.body)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the thread of a test went from a body to the one around, which is what a walk of nested bodies costs.
+    pub(crate) static BODIES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points the searches for a cycle of a drag visited in that thread (`crate::reframing`).
+    pub(crate) static POINTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a wire from `made_by`, deeper than `reader`, closes a cycle once the structures around `made_by` give its value

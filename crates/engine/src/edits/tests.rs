@@ -5807,6 +5807,315 @@ fn a_node_moved_to_another_frame_keeps_its_open_wire_and_its_size() {
     assert_eq!(text(&memory, "/p/h.lcf"), before);
 }
 
+/// What the canvas says of nodes dragged into another frame is what `node.reframe` does at the drop (notation 2.4). `b` reads `q`, which waits for
+/// `y` by an `after:`. In the arm of `y`, `b` would make the `match` read `q`: each would wait for the other, a cycle that an order wire closes
+/// as a value does (spec 5.2, 5.3). That order wire stays in the body of the function and crosses no edge.
+#[test]
+fn a_node_does_not_go_where_an_order_wire_closes_a_cycle() {
+    let text = "labcraft 1\n\nuse core\n\nfn h(x: f64, on: bool) -> (y: f64) {\n    y = match on {\n        true => yield x\n        false => yield 2.0\n    }\n    q = core.abs(x, after: y)\n    b = core.neg(q)\n}\n";
+    let (mut session, memory) = session();
+    memory.put("/p/h.lcf", text);
+    let drawing = drawn(&mut session, "h.lcf", text);
+    let params = json!({ "file": "h.lcf", "nodes": ["b"], "inside": "y", "arm": "true" });
+    let error = refused(&mut session, &Author::User, "node.reframe", params);
+    assert_eq!(error.code, "wire.cycle", "the command: {}", error.message);
+    let node = drawing.placed.iter().position(|placed| placed.name == "b").unwrap();
+    let body = drawing.bodies.iter().position(|body| body.arm == "true").unwrap();
+    let verdict = labcraft_diagram::reframing(&drawing, &[node], body);
+    assert!(matches!(&verdict, labcraft_diagram::Reframing::Refused(refusal) if refusal.code == "wire.cycle"), "the canvas: {verdict:?}");
+}
+
+/// What the canvas says of nodes dragged into another frame is what `node.reframe` does at the drop (notation 2.4). A value that a line of a
+/// second name takes through the edge of a loop leaves this loop: `k`, which `b` reads, when `b` goes out of the `for`; `a`, which `k = a` reads,
+/// when `a` goes into the `for`. The command refuses a move that does not say how (commands.md 6.7, `through`), so the canvas does not take
+/// the nodes as if no value left a loop. The value keeps its type, which the node that reads the line takes already.
+#[test]
+fn a_value_that_leaves_a_loop_by_a_line_is_not_passed_over() {
+    let out_of_the_loop = "labcraft 1\n\nuse core\n\nfn h(step: f64) -> (y: f64) {\n    y = for i in 0..3 {\n        k = step\n        b = core.abs(k)\n        last k\n    }\n}\n";
+    let into_the_loop = "labcraft 1\n\nuse core\n\nfn h(x: f64) -> (y: f64, z: f64) {\n    a = core.abs(x)\n    k = a\n    y = for i in 0..3 {\n        last x\n    }\n    z = core.neg(k)\n}\n";
+    let mut passed_over = Vec::new();
+    for (text, moved, into, value) in [(out_of_the_loop, "b", None, "k"), (into_the_loop, "a", Some("y"), "a")] {
+        let (mut session, memory) = session();
+        memory.put("/p/h.lcf", text);
+        let drawing = drawn(&mut session, "h.lcf", text);
+        let mut params = json!({ "file": "h.lcf", "nodes": [moved] });
+        if let Some(structure) = into {
+            params["inside"] = json!(structure);
+        }
+        let error = refused(&mut session, &Author::User, "node.reframe", params.clone());
+        assert_eq!((error.code, error.parameter.as_deref()), ("wire.out_of_scope", Some("through")), "the command: {}\n{text}", error.message);
+        let node = |name: &str| drawing.placed.iter().position(|placed| placed.name == name).unwrap();
+        let body = into.map_or(0, |structure| drawing.bodies.iter().position(|body| body.owner == Some(node(structure))).unwrap());
+        let verdict = labcraft_diagram::reframing(&drawing, &[node(moved)], body);
+        // One port named twice is one type twice: a `last` (notation 2.5).
+        let keeps_its_type = match &verdict {
+            labcraft_diagram::Reframing::Takes { leaving } => {
+                matches!(leaving.as_slice(), [one] if one.value == value && one.source == one.reader)
+            }
+            labcraft_diagram::Reframing::Refused(_) => false,
+        };
+        params["through"] = json!({ value: "last" });
+        ok(&mut session, "node.reframe", params);
+        let checked = ok(&mut session, "library.check", json!({}));
+        if !keeps_its_type || checked["summary"]["errors"] != 0 {
+            passed_over.push(format!("{text}`{moved}`: {verdict:?}, then {checked}"));
+        }
+    }
+    assert!(passed_over.is_empty(), "the canvas:\n{}", passed_over.join("\n"));
+}
+
+/// What the canvas says of nodes dragged into another frame is what `node.reframe` does at the drop (notation 2.4). The line `k = on` of the arm
+/// `false` reads the input `on`. The node `on` of the arm `true` would hide that input from the line (R-3), so neither takes the move.
+#[test]
+fn a_node_does_not_go_where_it_would_hide_what_a_line_reads() {
+    let text = "labcraft 1\n\nuse core\n\nfn h(on: f64, ok: bool) -> (y: f64) {\n    y = match ok {\n        true => {\n            on = core.neg(2.0)\n            yield 1.0\n        }\n        false => {\n            k = on\n            yield k\n        }\n    }\n}\n";
+    let (mut session, memory) = session();
+    memory.put("/p/h.lcf", text);
+    let drawing = drawn(&mut session, "h.lcf", text);
+    let params = json!({ "file": "h.lcf", "nodes": ["on"], "inside": "y", "arm": "false" });
+    let error = refused(&mut session, &Author::User, "node.reframe", params);
+    assert_eq!(error.code, "wire.out_of_scope", "the command: {}", error.message);
+    assert!(error.message.contains("would hide `on`"), "the command: {}", error.message);
+    let node = drawing.placed.iter().position(|placed| placed.name == "on").unwrap();
+    let body = drawing.bodies.iter().position(|body| body.arm == "false").unwrap();
+    let verdict = labcraft_diagram::reframing(&drawing, &[node], body);
+    assert!(matches!(&verdict, labcraft_diagram::Reframing::Refused(refusal) if refusal.code == "wire.out_of_scope"), "the canvas: {verdict:?}");
+}
+
+/// The canvas judges `moved` over the loop `into`, or over the body of the function when `into` is empty, then `node.reframe` moves it with
+/// `through`. What comes back: each value that leaves loops, as `a: f64, [f64], 1`, with the types of the port that gives the value and of the port
+/// that reads the value, which choose the passages (notation 2.5), and how many loops the value leaves; the text written; how many errors `check`
+/// finds.
+fn taken_out(program: &str, moved: &str, into: &str, through: Value) -> (Vec<String>, String, Value) {
+    let (mut session, memory) = session();
+    memory.put("/p/Limits.lct", "labcraft 1\n\ntype Limits = struct { low: f64, err: error }\n");
+    memory.put("/p/h.lcf", program);
+    let drawing = drawn(&mut session, "h.lcf", program);
+    let node = |name: &str| drawing.placed.iter().position(|placed| placed.name == name).unwrap_or_else(|| panic!("no node {name}: {program}"));
+    let mut params = json!({ "file": "h.lcf", "nodes": [moved], "through": through });
+    let mut body = 0;
+    if !into.is_empty() {
+        params["inside"] = json!(into);
+        body = drawing.bodies.iter().position(|body| body.owner == Some(node(into))).unwrap();
+    }
+    let verdict = labcraft_diagram::reframing(&drawing, &[node(moved)], body);
+    let labcraft_diagram::Reframing::Takes { leaving } = verdict else { panic!("{program}`{moved}`: {verdict:?}") };
+    let ty = |port: usize| drawing.ports[port].ty.map(|ty| drawing.types[ty].clone()).unwrap_or_default();
+    let leaving = leaving.iter().map(|one| format!("{}: {}, {}, {}", one.value, ty(one.source), ty(one.reader), one.exits.len())).collect();
+    ok(&mut session, "node.reframe", params);
+    let checked = ok(&mut session, "library.check", json!({}));
+    (leaving, text(&memory, "/p/h.lcf"), checked["summary"]["errors"].clone())
+}
+
+/// Notation 2.5: "the value's type, a `last`". An array and a range have a type of their own, which says nothing of the value read there, so
+/// the port of the value is named twice and a `last` keeps the type. The reader then reads the value as before, and `check` finds no error.
+#[test]
+fn a_value_read_in_an_array_or_a_range_leaves_a_loop_by_its_last_value() {
+    let into_y = |signature: &str, line: &str, reader: &str| {
+        format!("labcraft 1\n\nuse core\n\nfn h{signature} {{\n    {line}\n    y = for i in 0..3 {{\n        last x\n    }}\n{reader}}}\n")
+    };
+    let array = |values: &str| {
+        let reader = format!("    z = match on {{\n        true => yield [{values}]\n        false => yield [x, x]\n    }}\n");
+        into_y("(x: f64, on: bool) -> (y: f64, z: [f64])", "a = core.abs(x)", &reader)
+    };
+    let range = |bounds: &str| {
+        let reader = format!("    z = for i in {bounds} {{\n        last x\n    }}\n");
+        into_y("(k: i32, x: f64) -> (y: f64, z: f64)", "n = core.abs(k)", &reader)
+    };
+    let mut wrong = Vec::new();
+    for (program, moved, ty, call) in [
+        (array("x, a"), "a", "f64", "core.abs(x)"),
+        (array("a, x"), "a", "f64", "core.abs(x)"),
+        (range("0..n"), "n", "i32", "core.abs(k)"),
+        (range("n..9"), "n", "i32", "core.abs(k)"),
+        (range("k..n"), "n", "i32", "core.abs(k)"),
+    ] {
+        let (leaving, after, errors) = taken_out(&program, moved, "y", json!({ moved: "last" }));
+        let expected = format!("    y, {moved} = for i in 0..3 {{\n        {moved}2 = {call}\n        last x\n        last {moved}2\n    }}\n");
+        if leaving != [format!("{moved}: {ty}, {ty}, 1")] || !after.contains(&expected) || errors != 0 {
+            wrong.push(format!("{program}{leaving:?}, {errors} errors\n{after}"));
+        }
+    }
+    // The node that goes out reads the value second in its array.
+    let out = "labcraft 1\n\nuse array\nuse core\n\nfn h(x: f64) -> (y: f64) {\n    y = for i in 0..3 {\n        a = core.abs(x)\n        b = array.sum([x, a])\n        last a\n    }\n}\n";
+    let (leaving, after, errors) = taken_out(out, "b", "", json!({ "a": "last" }));
+    let expected = "    y, a = for i in 0..3 {\n        a2 = core.abs(x)\n        last a2\n        last a2\n    }\n    b = array.sum([x, a])\n";
+    if leaving != ["a: f64, f64, 1"] || !after.contains(expected) || errors != 0 {
+        wrong.push(format!("{out}{leaving:?}, {errors} errors\n{after}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Notation 2.4: a value that goes through a line of a second name, which reads the node moved or gives a value to that node, keeps its type, since
+/// what reads the line takes that type already. So the two types compared are one, that of the port that gives the value: a `last` for each loop,
+/// or a carry for an `error`, by the rule of 2.5 for two types alike. A field that leaves the loop has the type of the port that reads the field
+/// instead, when that port has one (`core.to_f32(m)`, not `core.abs(m)`).
+/// `check` finds no error in what the command then writes.
+#[test]
+fn a_value_that_goes_through_a_line_leaves_a_loop_with_its_type() {
+    let program =
+        |signature: &str, lines: &str| format!("labcraft 1\n\nuse array\nuse core\nuse errors\nuse time\n\nfn h{signature} {{\n{lines}}}\n");
+    // `b` goes out of the loop `y`, which holds `lines`.
+    let out = |given: &str, lines: &str| program(&format!("({given}) -> (y: f64)"), &format!("    y = for i in 0..3 {{\n{lines}    }}\n"));
+    // What `before` gives goes into the loop `y`, and `after` reads it.
+    let into = |outputs: &str, before: &str, after: &str| {
+        program(
+            &format!("(x: f64, on: bool, step: Limits) -> (y: f64{outputs})"),
+            &format!("{before}    y = for i in 0..3 {{\n        last x\n    }}\n{after}"),
+        )
+    };
+    let (a, s) = ("    a = core.abs(x)\n", "    s = core.select(on, step, step)\n");
+    let a_leaves = "    y, a = for i in 0..3 {\n        a2 = core.abs(x)\n        last x\n        last a2\n    }\n";
+    let s_leaves = "    y, s = for i in 0..3 {\n        s2 = core.select(on, step, step)\n        last x\n        last s2\n    }\n";
+    let narrow = "    a = core.to_f32(x)\n";
+    let narrow_leaves = "    y, a = for i in 0..3 {\n        a2 = core.to_f32(x)\n        last x\n        last a2\n    }\n";
+    let deep = "    y = for i in 0..3 {\n        w = for j in 0..3 {\n            last x\n        }\n        last w\n    }\n";
+    let last = |value: &str| json!({ value: "last" });
+    let rows = [
+        // A plain line, then a chain of two, whose value the node reads.
+        (
+            out("step: f64", "        k = step\n        b = core.to_f32(k)\n        last k\n"),
+            ("b", ""),
+            "k: f64, f64, 1",
+            last("k"),
+            "    y, k = for i in 0..3 {\n        k2 = step\n        last k2\n        last k2\n    }\n    b = core.to_f32(k)\n",
+        ),
+        (
+            out("step: f64", "        j = step\n        k = j\n        b = core.to_f32(k)\n        last j\n"),
+            ("b", ""),
+            "k: f64, f64, 1",
+            last("k"),
+            "    y, k = for i in 0..3 {\n        j = step\n        k2 = j\n        last j\n        last k2\n    }\n    b = core.to_f32(k)\n",
+        ),
+        // A line that takes a field: the value is a number, and the port that gives it a struct. The input of `b` says the type, or none does.
+        (
+            out("step: Limits", "        m = step.low\n        b = core.to_f32(m)\n        last m\n"),
+            ("b", ""),
+            "m: f64, f64, 1",
+            last("m"),
+            "        m2 = step.low\n        last m2\n        last m2\n    }\n    b = core.to_f32(m)\n",
+        ),
+        (
+            out("step: Limits", "        m = step.low\n        b = core.abs(m)\n        last m\n"),
+            ("b", ""),
+            "m: Limits, Limits, 1",
+            last("m"),
+            "        m2 = step.low\n        last m2\n        last m2\n    }\n    b = core.abs(m)\n",
+        ),
+        // The line gives an element of the array that `b` reads.
+        (
+            out("step: f64, x: f64", "        k = step\n        b = array.sum([x, k])\n        last k\n"),
+            ("b", ""),
+            "k: f64, f64, 1",
+            last("k"),
+            "        k2 = step\n        last k2\n        last k2\n    }\n    b = array.sum([x, k])\n",
+        ),
+        // An `error`, whole, then a field of a struct.
+        (
+            out("x: f64", "        e = time.wait(1 s)\n        k = e\n        b = errors.merge(k, none)\n        last x\n"),
+            ("b", ""),
+            "k: error, error, 1",
+            json!({ "k": "carry" }),
+            "carry k2_2 = none {\n        e = time.wait(1 s)\n        k2 = e\n        next k2_2 = k2\n        last x\n    }\n    b = errors.merge(k, none)\n",
+        ),
+        (
+            out("x: f64, step: Limits", "        m = step.err\n        b = errors.merge(m, none)\n        last x\n"),
+            ("b", ""),
+            "m: error, error, 1",
+            json!({ "m": "carry" }),
+            "carry m2_2 = none {\n        m2 = step.err\n        next m2_2 = m2\n        last x\n    }\n    b = errors.merge(m, none)\n",
+        ),
+        // A plain line, then a chain of two, that reads the node.
+        (into(", z: f32", &format!("{a}    k = a\n"), "    z = core.to_f32(k)\n"), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+        (into(", z: f32", &format!("{a}    k = a\n    j = k\n"), "    z = core.to_f32(j)\n"), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+        // A line that takes a field, read or that gives an output of the function.
+        (into(", z: f32", &format!("{s}    m = s.low\n"), "    z = core.to_f32(m)\n"), ("s", "y"), "s: Limits, Limits, 1", last("s"), s_leaves),
+        (into(", z: f64", s, "    z = s.low\n"), ("s", "y"), "s: Limits, Limits, 1", last("s"), s_leaves),
+        // A line that nothing reads, one that a node waits for, and one that an array reads.
+        (into("", &format!("{a}    k = a\n"), ""), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+        (into("", &format!("{a}    k = a\n"), "    z = core.abs(x, after: k)\n"), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+        (into(", z: f64", &format!("{a}    k = a\n"), "    z = array.sum([x, k])\n"), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+        // An `f32` that reaches an `f64`: an input behind a line, then an output of the function, behind one line and behind two.
+        (into(", z: i32", &format!("{narrow}    k = a\n"), "    z = core.to_i32(k)\n"), ("a", "y"), "a: f32, f32, 1", last("a"), narrow_leaves),
+        (into(", n: f64", narrow, "    n = a\n"), ("a", "y"), "a: f32, f32, 1", last("a"), narrow_leaves),
+        (into(", n: f64", &format!("{narrow}    k = a\n"), "    n = k\n"), ("a", "y"), "a: f32, f32, 1", last("a"), narrow_leaves),
+        // Two loops left at once, by the node that reads the line, then by the line. In the third program, `t` takes `a` out of the inner loop alone.
+        (
+            program(
+                "(step: f64) -> (y: f64)",
+                "    y = for i in 0..3 {\n        w = for j in 0..3 {\n            k = step\n            b = core.to_f32(k)\n            last k\n        }\n        last w\n    }\n",
+            ),
+            ("b", ""),
+            "k: f64, f64, 2",
+            json!({ "k": ["last", "last"] }),
+            "    b = core.to_f32(k)\n",
+        ),
+        (
+            program("(x: f64) -> (y: f64, z: f32)", &format!("{a}    k = a\n{deep}    z = core.to_f32(k)\n")),
+            ("a", "w"),
+            "a: f64, f64, 2",
+            json!({ "a": ["last", "last"] }),
+            "    k = a\n",
+        ),
+        (
+            program("(x: f64) -> (y: f64)", &format!("{a}    k = a\n{}", deep.replace("        w =", "        t = core.to_f32(a)\n        w ="))),
+            ("a", "w"),
+            "a: f64, f64, 2",
+            json!({ "a": ["last", "last"] }),
+            "    k = a\n",
+        ),
+        // A reader that takes any number.
+        (
+            out("step: f64", "        k = step\n        b = core.abs(k)\n        last k\n"),
+            ("b", ""),
+            "k: f64, f64, 1",
+            last("k"),
+            "        k2 = step\n        last k2\n        last k2\n    }\n    b = core.abs(k)\n",
+        ),
+        (into(", z: f64", &format!("{a}    k = a\n"), "    z = core.neg(k)\n"), ("a", "y"), "a: f64, f64, 1", last("a"), a_leaves),
+    ];
+    let mut wrong = Vec::new();
+    for (program, (moved, into), expected, through, written) in rows {
+        let (leaving, after, errors) = taken_out(&program, moved, into, through);
+        if leaving != [expected] || !after.contains(written) || errors != 0 {
+            wrong.push(format!("{program}{leaving:?}, not {expected}; {errors} errors\n{after}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Notation 2.5: where a port reads the value itself, whole or by a field, the types of the two ports are compared as for a wire drawn from one to
+/// the other. An input that takes any number has no type to compare.
+#[test]
+fn a_value_that_a_port_reads_leaves_a_loop_by_the_types_of_the_two_ports() {
+    let into = |line: &str, reader: &str| {
+        format!(
+            "labcraft 1\n\nuse core\n\nfn h(x: f64, on: bool, step: Limits) -> (y: f64, z: f64) {{\n    {line}\n    y = for i in 0..3 {{\n        last x\n    }}\n    z = {reader}\n}}\n"
+        )
+    };
+    let out = "labcraft 1\n\nuse core\n\nfn h(x: f64) -> (y: f64) {\n    y = for i in 0..3 {\n        a = core.abs(x)\n        b = core.neg(a)\n        last a\n    }\n}\n";
+    let found = [
+        (into("a = core.abs(x)", "core.neg(a)"), "a", "y", "a"),
+        (into("s = core.select(on, step, step)", "core.abs(s.low)"), "s", "y", "s"),
+        (out.to_owned(), "b", "", "a"),
+    ]
+    .map(|(program, moved, into, value)| taken_out(&program, moved, into, json!({ value: "collect" })).0);
+    assert_eq!(found, [["a: f64, , 1"], ["s: Limits, , 1"], ["a: f64, , 1"]]);
+}
+
+/// Commands.md 6.7: a value that leaves its new frame "takes a suffix inside (N-14)", so the node `o` of the arm of `z` hides the outer `o` from `s`
+/// in the arm of `y` neither for the canvas nor for the command. The function has another `o`, so the output of `y` keeps the name with its suffixes.
+/// The one error is the hole that the other arm yields (9.1).
+#[test]
+fn a_node_that_leaves_its_new_frame_goes_beside_what_reads_an_outer_value_of_its_name() {
+    let program = "labcraft 1\n\nuse core\n\nfn h(x: f64, on: bool) -> (y: f64, z: f64) {\n    o = core.mul(x, 2.0)\n    y = match on {\n        true => {\n            s = core.add(x, o)\n            yield s\n        }\n        false => yield x\n    }\n    z = match on {\n        true => {\n            o = core.add(x, 1.0)\n            yield o\n        }\n        false => yield x\n    }\n}\n";
+    let (leaving, after, errors) = taken_out(program, "@16", "y", json!({}));
+    let expected = "labcraft 1\n\nuse core\n\nfn h(x: f64, on: bool) -> (y: f64, z: f64) {\n    o = core.mul(x, 2.0)\n    y, o2_2 = match on {\n        true => {\n            o2 = core.add(x, 1.0)\n            s = core.add(x, o)\n            yield (s, o2)\n        }\n        false => yield (x, ?)\n    }\n    z = match on {\n        true => yield o2_2\n        false => yield x\n    }\n}\n";
+    assert!(leaving.is_empty(), "{leaving:?}");
+    assert_eq!(after, expected);
+    assert_eq!(errors, 1, "{after}");
+}
+
 /// The `Step` of `examples/Step.lct`: its fields are worked out by hand from it, in the order of their declaration.
 const STEP: &str =
     "labcraft 1\n\ntype Step = struct {\n    name: string,\n    route: string,\n    voltage: f64[V],\n    low: f64[V],\n    high: f64[V],\n}\n";

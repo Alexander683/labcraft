@@ -258,6 +258,30 @@ fn main(x: f64, on: bool) -> (y: f64, z: f64) {
     assert_eq!(code(&verdict), "wire.cycle", "{verdict:?}");
 }
 
+/// Commands.md 6.7: `b` reads `a` as the second element of an array, and the arm yields `b`. In the body of the function, `b` would read `a` as an
+/// output of the `match`, which would read what it gives.
+#[test]
+fn a_node_that_reads_a_value_second_in_an_array_does_not_leave_the_arm_that_yields_it() {
+    let main = "labcraft 1
+
+use array
+use core
+
+fn main(x: f64, on: bool) -> (y: f64) {
+    y = match on {
+        true => {
+            a = core.neg(x)
+            b = array.sum([x, a])
+            yield b
+        }
+        false => yield x
+    }
+}
+";
+    let (_, verdict) = judged(main, &["b"], |_| 0);
+    assert_eq!(code(&verdict), "wire.cycle", "{verdict:?}");
+}
+
 /// Refused: a carry of the new frame hides the `e` that `w` reads (R-3); the new frame binds `o` already; a node moved
 /// would hide the outer `o` from `s`, which reads it in the new frame (R-3); the value that `z` waits for would be in an
 /// arm (R-17); a structure among the nodes; a `next` out of its loop (R-6).
@@ -313,7 +337,7 @@ fn main(x: f64, on: bool) -> (y: f64, z: f64) {
     z = match on {
         true => {
             o = core.add(x, 1.0)
-            yield o
+            yield x
         }
         false => yield x
     }
@@ -529,7 +553,7 @@ fn main(x: f64, xs: [f64], on: bool) -> (y: f64) {
 
 /// The drawing of the function of the signature `signature` and the lines `lines`.
 fn drawing_of_lines(signature: &str, lines: &str) -> Drawing {
-    let main = format!("labcraft 1\n\nuse core\nuse time\n\nfn main{signature} {{\n{lines}}}\n");
+    let main = format!("labcraft 1\n\nuse array\nuse core\nuse time\n\nfn main{signature} {{\n{lines}}}\n");
     drawing_with(&[("main.lcf", main.as_str()), ("Limits.lct", LIMITS)])
 }
 
@@ -735,6 +759,239 @@ fn a_node_goes_where_a_line_takes_part_in_no_cycle() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Commands.md 6.7: each value of an array and each bound of a range is a read of its own, on a node, at the head of a loop and in what a body gives
+/// its structure. The first value of each row takes part in nothing: the second one alone decides.
+#[test]
+fn a_value_read_second_counts_as_the_first_one() {
+    let arrays = |arm: &str| format!("    y = match on {{\n        true => {{\n{arm}        }}\n        false => yield [x, x]\n    }}\n");
+    let rows = [
+        // Into the arm, `n` leaves it for the end of the range, and `y` reads what that loop gives.
+        (
+            "(x: f64, on: bool, k: i32) -> (y: f64)",
+            format!(
+                "    n = core.abs(k)\n    w = for i in k..n {{\n        last x\n    }}\n{}",
+                matched("y", "            t = core.abs(w)\n            yield t\n")
+            ),
+            "n",
+            "y true",
+            "wire.cycle",
+        ),
+        // The arm, then the loop, reads `b`, which reads what they give.
+        (
+            "(x: f64, on: bool) -> (y: [f64])",
+            arrays("            a = core.neg(x)\n            b = core.abs(a)\n            yield [x, b]\n"),
+            "b",
+            "",
+            "wire.cycle",
+        ),
+        (
+            "(x: f64) -> (y: [f64])",
+            "    y = for i in 0..3 {\n        a = core.neg(x)\n        b = core.abs(a)\n        last [x, b]\n    }\n".to_owned(),
+            "b",
+            "",
+            "wire.cycle",
+        ),
+        // The arm gives `a`, and not `b`.
+        (ONE, matched("y", "            a = core.neg(x)\n            b = array.sum([x, a])\n            yield a\n"), "b", "", "takes"),
+        // The node `k` would hide the input `k` from `s` (R-3), and the carry `e` hides the input `e` from `w`.
+        (
+            "(x: f64, on: bool, k: f64) -> (y: f64)",
+            "    y = match on {\n        true => {\n            k = core.neg(x)\n            yield x\n        }\n        false => {\n            s = array.sum([x, k])\n            yield s\n        }\n    }\n"
+                .to_owned(),
+            "k",
+            "y false",
+            "wire.out_of_scope",
+        ),
+        (
+            "(x: f64, e: f64) -> (y: f64, w: f64)",
+            "    w = array.sum([x, e])\n    y = loop carry e = 0.0 {\n        n = core.add(e, 1.0)\n        next e = n\n        until true\n    }\n".to_owned(),
+            "w",
+            "y ",
+            "wire.out_of_scope",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (signature, lines, nodes, into, expected) in &rows {
+        let said = dragged(signature, lines, nodes, into);
+        if said != *expected {
+            wrong.push(format!("{lines}`{nodes}` into `{into}`: {said}, not {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The values that an input reads in an array or in a range, each once. None for a path, also when it takes a field.
+#[test]
+fn an_input_lists_the_values_that_it_reads_in_parts() {
+    let drawing = drawing_of_lines(
+        "(x: f64, on: bool, step: Limits, n: i32) -> (y: [f64])",
+        "    b = array.sum([x, step.low, x, step.low])\n    c = core.abs(step.low)\n    d = core.abs(x)\n    w = for i in 0..n {\n        last x\n    }\n    y = match on {\n        true => yield [x]\n        false => yield [x, b]\n    }\n",
+    );
+    let read = ["b.values", "c.x", "d.x", "w.i", "y"].map(|name| {
+        let port = drawing.ports.iter().find(|port| port.input && port.name == name).unwrap_or_else(|| panic!("no input {name}"));
+        port.in_parts.join(" ")
+    });
+    assert_eq!(read, ["x step", "", "", "n", "x"]);
+}
+
+/// Spec 5.2 counts the names of an `after:` among the inputs of a line, so an order wire closes a cycle as a value does, by whatever name (a value,
+/// a second name, a label), and wherever that name stands in the list. A cycle comes before an order wire that would leave a structure (R-17).
+#[test]
+fn an_order_wire_counts_in_a_cycle_as_a_value_does() {
+    let gives_t = matched("y", "            t = core.neg(x)\n            yield t\n");
+    let reads_z = matched("y", "            t = core.abs(z)\n            yield t\n");
+    let beside = |lines: &str| format!("{gives_t}{lines}");
+    // The node `k` of the arm `true`, and `s` of the other arm, which waits for the `k` of the function.
+    let hidden = |outer: &str| {
+        format!(
+            "{outer}    y = match on {{\n        true => {{\n            k = core.abs(x)\n            yield x\n        }}\n        false => {{\n            s = core.abs(x, after: k)\n            yield s\n        }}\n    }}\n"
+        )
+    };
+    let rows = [
+        // `b` would be in `y`, and waits for what reads `y`, or reads what waits for `y`.
+        (beside("    q = core.abs(x, after: y)\n    b = core.neg(q)\n"), "b", "y true", "wire.cycle"),
+        (beside("    q = core.neg(y)\n    b = core.abs(x, after: q)\n"), "b", "y true", "wire.cycle"),
+        (beside("    d = core.neg(x)\n    q = core.neg(y)\n    b = core.abs(x, after: (d, q))\n"), "b", "y true", "wire.cycle"),
+        (beside("    #q: core.neg(y)\n    b = core.abs(x, after: #q)\n"), "b", "y true", "wire.cycle"),
+        // `m` is a second name of what `y` gives.
+        (
+            "    y, ok = match on {\n        true => yield (x, on)\n        false => yield (x, on)\n    }\n    m = ok\n    n = core.abs(x, after: m)\n"
+                .to_owned(),
+            "n",
+            "y true",
+            "wire.cycle",
+        ),
+        // `d` does not depend on `y`.
+        (beside("    d = core.neg(x)\n    q = core.neg(y)\n    b = core.abs(x, after: d)\n"), "b", "y true", "takes"),
+        // `y` would read `z`, which waits for `a`. The arm gives `a` to `w` alone: without `w`, nothing takes `a` out of the arm.
+        (format!("    a = core.abs(x)\n    z = core.neg(x, after: a)\n{reads_z}"), "a", "y true", "wire.out_of_scope"),
+        (format!("    a = core.abs(x)\n    w = core.neg(a)\n    z = core.neg(x, after: a)\n{reads_z}"), "a", "y true", "wire.cycle"),
+        // In `v`, inside the arm, `a` goes out as far as `w`, which stands in the arm too: `z` still waits for nothing.
+        (
+            format!(
+                "    a = core.abs(x)\n    z = core.neg(x, after: a)\n{}",
+                matched(
+                    "y",
+                    "            v = match on {\n                true => yield x\n                false => yield x\n            }\n            w = core.add(v, a)\n            u = core.add(w, z)\n            yield u\n",
+                )
+            ),
+            "a",
+            "v true",
+            "wire.out_of_scope",
+        ),
+        // `z` goes out of `y`, and waits for the `a` that `y` gives to `w`.
+        (
+            matched(
+                "y",
+                "            a = core.abs(x)\n            w = core.neg(a)\n            z = core.neg(x, after: a)\n            yield z\n",
+            ),
+            "w z",
+            "",
+            "wire.cycle",
+        ),
+        // `w` waits for `a` from another arm of `y`: `y` does not read what it gives to `z`, the order wire leaves its arm.
+        (
+            format!(
+                "    a = core.abs(x)\n{}    z = core.neg(a)\n",
+                "    y = match on {\n        true => yield x\n        false => {\n            w = core.neg(x, after: a)\n            yield w\n        }\n    }\n"
+            ),
+            "a",
+            "y true",
+            "wire.out_of_scope",
+        ),
+        // The node on line 11, then on line 12, would hide from `s` the node `k`, or the line `k` (R-3).
+        (hidden("    k = core.neg(x)\n"), "@11", "y false", "wire.out_of_scope"),
+        (hidden("    a = core.neg(x)\n    k = a\n"), "@12", "y false", "wire.out_of_scope"),
+    ];
+    let mut wrong = Vec::new();
+    for (lines, nodes, into, expected) in &rows {
+        let said = dragged(ONE, lines, nodes, into);
+        if said != *expected {
+            wrong.push(format!("{lines}`{nodes}` into `{into}`: {said}, not {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec R-3: a line reads the nearest value of its name, as a node does. A node moved between the line and that value, in the frame of the line or in
+/// one around the line, would hide the value; so would a value that stands between the line and the new place of the node that the line reads.
+#[test]
+fn a_node_does_not_go_where_a_line_would_read_another_value() {
+    // The node `k` of the arm `true`, and what the arm `false` holds.
+    let beside = |arm: &str| {
+        format!(
+            "    y = match on {{\n        true => {{\n            k = core.neg(x)\n            yield x\n        }}\n        false => {{\n{arm}        }}\n    }}\n"
+        )
+    };
+    let past = |carry: &str| {
+        format!(
+            "    y = loop carry {carry} = 0.0 {{\n        v = match on {{\n            true => {{\n                w = core.neg(x)\n                t = for i in 0..3 {{\n                    m = w\n                    last m\n                }}\n                yield t\n            }}\n            false => yield {carry}\n        }}\n        next {carry} = v\n        until true\n    }}\n"
+        )
+    };
+    let own_name = "            u = loop carry k = 0.0 {\n                m = k\n                next k = m\n                until true\n            }\n            yield u\n";
+    let in_a_loop = "            w = for i in 0..3 {\n                m = k\n                last m\n            }\n            yield w\n";
+    let rows = [
+        ("(x: f64, on: bool, k: f64) -> (y: f64)", beside("            m = k\n            yield m\n"), "k", "y false", "wire.out_of_scope"),
+        ("(x: f64, on: bool, k: f64) -> (y: f64)", beside(in_a_loop), "k", "y false", "wire.out_of_scope"),
+        ("(x: f64, on: bool, k: f64) -> (y: f64)", beside(in_a_loop), "k", "w ", "wire.out_of_scope"),
+        ("(x: f64, on: bool, k: Limits) -> (y: f64)", beside("            m = k.low\n            yield m\n"), "k", "y false", "wire.out_of_scope"),
+        // The line of the arm reads `x`, and nothing reads the input `k`.
+        ("(x: f64, on: bool, k: f64) -> (y: f64)", beside("            m = x\n            yield m\n"), "k", "y false", "takes"),
+        // `w` goes out to the body of the function, past the loop `y`, whose carry `w` would hide it from the line `m`. A carry `c` hides nothing.
+        ("(x: f64, on: bool) -> (y: f64)", past("w"), "w", "", "wire.out_of_scope"),
+        ("(x: f64, on: bool) -> (y: f64)", past("c"), "w", "", "takes"),
+        // The input `w` stands further out than the loop `y`, where `w` goes.
+        ("(x: f64, on: bool, w: f64) -> (y: f64)", past("c"), "w", "y ", "takes"),
+        // The line reads the carry `k` of its own loop, and `t` reads the input `k` from outside the arm.
+        ("(x: f64, on: bool, k: f64) -> (y: f64)", beside(own_name), "k", "y false", "takes"),
+        (
+            "(x: f64, on: bool, k: f64) -> (y: f64)",
+            format!("{}    t = core.abs(k)\n", beside("            m = x\n            yield m\n")),
+            "k",
+            "y false",
+            "takes",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (signature, lines, nodes, into, expected) in &rows {
+        let said = dragged(signature, lines, nodes, into);
+        if said != *expected {
+            wrong.push(format!("{lines}`{nodes}` into `{into}`: {said}, not {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Commands.md 6.7: a value that leaves a structure "keeps its name outside and takes a suffix inside (N-14)", so the node `k` of the loop hides the
+/// input `k` in neither arm of `y` when `w` reads the node outside that arm. Without `w`, the node keeps its name in the arm, and hides the input
+/// (R-3) from the node `v` or from the line `m`. Out of one arm into the other, `y` reads `k`, which leaves: a cycle, and nothing hidden.
+#[test]
+fn a_value_that_leaves_its_new_frame_hides_nothing_there() {
+    let from_a_loop = |read: &str| {
+        format!(
+            "    y = match on {{\n        true => {{\n            v = core.abs(k)\n            yield v\n        }}\n        false => {{\n            m = k\n            yield m\n        }}\n    }}\n    z = for i in 0..3 {{\n        k = core.neg(x)\n        w = core.abs({read})\n        last w\n    }}\n"
+        )
+    };
+    let from_an_arm = "    y = match on {\n        true => {\n            k = core.neg(x)\n            yield k\n        }\n        false => {\n            m = k\n            yield m\n        }\n    }\n    z = x\n";
+    let rows = [
+        (from_a_loop("k"), "k", "y true", "takes"),
+        (from_a_loop("k"), "k", "y false", "takes"),
+        (from_a_loop("x"), "k", "y true", "wire.out_of_scope"),
+        (from_a_loop("x"), "k", "y false", "wire.out_of_scope"),
+        (from_an_arm.to_owned(), "k", "y false", "wire.cycle"),
+        // `y` would read the `n` that it gives, which the command finds before the name `k` that nothing gives out of the arm.
+        (from_an_arm.replace("            yield k\n", "            n = core.abs(x)\n            yield n\n"), "k n", "y false", "wire.cycle"),
+    ];
+    let mut wrong = Vec::new();
+    for (lines, nodes, into, expected) in &rows {
+        let said = dragged("(x: f64, on: bool, k: f64) -> (y: f64, z: f64)", lines, nodes, into);
+        if said != *expected {
+            wrong.push(format!("{lines}`{nodes}` into `{into}`: {said}, not {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `a` goes into the arm of `y`. 20,000 lines name `a`, `q` reads each of these names, and a chain of 20,000 names goes from `q` to `c`: `y` reads
 /// `c`, which closes a cycle at the far end of the chain, or `x`. A search for each line that names `a` would walk the whole chain each time. No
 /// bound on the cost is asserted. The lines and the inputs are put into the drawing by hand, so that `check` and the layout do not take the time.
@@ -759,4 +1016,103 @@ fn a_node_that_many_lines_name_goes_into_an_arm_or_closes_a_cycle_far_away() {
         code(&reframing(&drawing, &[node(&drawing, "a")], body_of(&drawing, "y", "true")))
     });
     assert_eq!(said, ["takes", "wire.cycle"]);
+}
+
+/// How many times `asked` goes from a body to the one around. The drawing that it is asked of has `depth` arms, one in the other, `t` in the
+/// innermost one, and beside `t` `many` lines of a second name, or as many inputs, which read `value`. A `value` with a `#` stands for `many`
+/// values of the function, one for each reader.
+fn bodies_left(depth: usize, value: &str, (by_line, many): (bool, usize), asked: &dyn Fn(&Drawing)) -> usize {
+    let mut arm = "t = core.abs(x)\nyield t\n".to_owned();
+    for level in 1..depth {
+        arm = format!("w{level} = match on {{\ntrue => {{\n{arm}}}\nfalse => yield x\n}}\nyield w{level}\n");
+    }
+    let beside = matched("z", "            u = core.neg(x)\n            yield u\n");
+    let mut drawing = drawing_of_lines(TWO, &format!("    a = core.neg(x)\n    c = core.neg(a)\n{}{beside}", matched("y", &arm)));
+    let input = drawing.ports.iter().position(|port| port.input && port.name == "t.x").unwrap();
+    let outer = drawing.ports.iter().position(|port| !port.input && !port.notch && port.name == "x").unwrap();
+    let innermost = drawing.placed[node(&drawing, "t")].body;
+    for at in 0..many {
+        let read = value.replace('#', &at.to_string());
+        if read != value {
+            let port = crate::Port { name: read.clone(), ..drawing.ports[outer].clone() };
+            drawing.ports.push(port);
+        }
+        if by_line {
+            drawing.bodies[innermost].undrawn_names.insert(format!("k{at}"), (read, None));
+        } else {
+            let port = crate::Port { value: read, ..drawing.ports[input].clone() };
+            drawing.ports.push(port);
+        }
+    }
+    let count = || crate::ports::BODIES_LEFT.with(std::cell::Cell::get);
+    let before = count();
+    asked(&drawing);
+    count() - before
+}
+
+/// A line or an input more in a deep body asks for no further walk of the bodies around, neither to find what its name names nor for the way of
+/// its value: each of the two is worked out once, whatever number of lines ask for it. Three callers read the drawing: the drag of a node beside
+/// that body, the drag into it, whose search for a cycle goes through the lines, and the preview of a structure put around a node.
+#[test]
+fn one_more_read_in_a_deep_body_asks_for_no_further_walk() {
+    let takes = |drawing: &Drawing, body: usize| {
+        assert_eq!(reframing(drawing, &[node(drawing, "a")], body), Reframing::Takes { leaving: Vec::new() });
+    };
+    let beside = |drawing: &Drawing| takes(drawing, body_of(drawing, "z", "true"));
+    let into = |drawing: &Drawing| takes(drawing, drawing.placed[node(drawing, "t")].body);
+    let around = |drawing: &Drawing| {
+        let node = &drawing.placed[node(drawing, "a")];
+        let head = crate::Head::of_a_hole(crate::StructureKind::For, &std::collections::BTreeSet::new());
+        crate::surrounding(drawing, &head, 0, (node.x, node.y), (node.x + node.width, node.y + node.height)).unwrap();
+    };
+    let asked = [
+        ("a drag beside", &beside as &dyn Fn(&Drawing)),
+        ("a drag into the body", &into as &dyn Fn(&Drawing)),
+        ("a structure", &around as &dyn Fn(&Drawing)),
+    ];
+    let mut wrong = Vec::new();
+    // `x` and `t` are read in that body already; the first one that reads `a` asks what `a` is.
+    for (value, few) in [("x", 0), ("v#", 0), ("t", 0), ("a", 1)] {
+        for (question, asked) in asked {
+            // The search asks what each name of the body is, once: here, each `v#` is another name.
+            if (question, value) == ("a drag into the body", "v#") {
+                continue;
+            }
+            for by_line in [true, false] {
+                for depth in [2, 20] {
+                    let costs = [few, 1_000].map(|many| bodies_left(depth, value, (by_line, many), asked));
+                    if costs[0] != costs[1] {
+                        wrong.push(format!("{question}, `{value}`, by a line: {by_line}, {depth} deep: {costs:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Many nodes that read the end of one chain, dragged out of an arm together, ask what each node or line of the chain reads once, not once for each
+/// node dragged.
+#[test]
+fn nodes_dragged_together_visit_what_they_read_once() {
+    let length = 200;
+    for by_line in [false, true] {
+        let link = |at: usize| {
+            let before = if at == 0 { "a".to_owned() } else { format!("c{}", at - 1) };
+            if by_line { format!("    c{at} = {before}\n") } else { format!("    c{at} = core.abs({before})\n") }
+        };
+        let chain: String = (0..length).map(link).collect();
+        let visited = [1, 100].map(|many| {
+            let nodes: String = (0..many).map(|at| format!("            m{at} = core.neg(c{})\n", length - 1)).collect();
+            let arm = matched("y", &format!("{nodes}            yield x\n"));
+            let drawing = drawing_of_lines(ONE, &format!("    a = core.abs(x)\n{chain}{arm}"));
+            let dragged: Vec<usize> = (0..many).map(|at| node(&drawing, &format!("m{at}"))).collect();
+            let count = || crate::ports::POINTS_VISITED.with(std::cell::Cell::get);
+            let before = count();
+            assert_eq!(code(&reframing(&drawing, &dragged, 0)), "takes");
+            count() - before
+        });
+        // The nodes, the chain and `a`.
+        assert_eq!(visited, [1 + length + 1, 100 + length + 1], "by a line: {by_line}");
+    }
 }

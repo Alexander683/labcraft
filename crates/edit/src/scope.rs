@@ -223,7 +223,7 @@ pub(crate) fn values(function: &Function) -> Vec<Value> {
     found
 }
 
-/// The names of the values of the function, for [`only_names`].
+/// The names of the values of the function, for [`only_names`] and [`is_no_node`].
 pub(crate) fn value_names(function: &Function) -> HashSet<Name> {
     values(function).into_iter().map(|value| value.name).collect()
 }
@@ -234,6 +234,25 @@ pub(crate) fn value_names(function: &Function) -> HashSet<Name> {
 pub(crate) fn only_names(statement: &Statement, values: &HashSet<Name>) -> bool {
     matches!(&statement.kind, StatementKind::Binding { value: Rhs::Operand(Operand::Path(path)), .. }
         if path.rest.is_empty() || values.contains(&path.first))
+}
+
+/// The names of the outputs of the function, for [`is_no_node`] and [`gives_an_output`].
+pub(crate) fn output_names(function: &Function) -> HashSet<Name> {
+    function.signature.outputs.iter().map(|output| output.name).collect()
+}
+
+/// Whether the line at `loc`, `statement`, designates no node (spec 11): it only gives a new name ([`only_names`]), or it gives an output of
+/// the function what it holds ([`gives_an_output`]). `values` are the [`value_names`] of the function, and `outputs` its [`output_names`].
+pub(crate) fn is_no_node(loc: &Loc, statement: &Statement, values: &HashSet<Name>, outputs: &HashSet<Name>) -> bool {
+    only_names(statement, values) || gives_an_output(loc, statement, outputs)
+}
+
+/// Whether a line gives an output of the function a constant or an array, which makes no node (R-4). Only a line of the body of the function
+/// binds an output (R-2): in an arm or a loop, a line of that name binds a value of its own (R-3).
+pub(crate) fn gives_an_output(loc: &Loc, statement: &Statement, outputs: &HashSet<Name>) -> bool {
+    loc.body.is_empty()
+        && matches!(&statement.kind, StatementKind::Binding { value: Rhs::Operand(_), .. })
+        && line_name(statement).is_some_and(|name| outputs.contains(&name))
 }
 
 /// How deep the bodies of two paths are the same: the body that both see, from the body of the function.

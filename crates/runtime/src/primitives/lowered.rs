@@ -428,3 +428,21 @@ fn g(negative: f64, signalling: f64) -> (a: bytes, b: bytes, c: bytes) {
     // By hand (spec A.2, decision of the owner, 2026-11-19): every `nan` is 7fc00000, turned around 0000c07f.
     assert_eq!(shown, ["7fc00000", "7fc00000", "0000c07f"]);
 }
+
+#[test]
+fn array_sum_of_durations_gives_seconds_and_converts_to_duration() {
+    let source = "labcraft 1
+
+use array
+
+fn g(times: [duration], empty: [duration]) -> (total: duration, zero: duration, ms: f64[ms]) {
+    total = array.sum(times)
+    zero = array.sum(empty)
+    ms = array.sum(times)
+}
+";
+    let times = Value::array(vec![Value::Duration(100_000_000), Value::Duration(200_000_000)]);
+    let shown = shown(source, vec![times, Value::array(vec![])]);
+    // By hand (spec 3.5, A.2): 100 ms + 200 ms is 0.3 s as a duration and 300 ms as f64[ms]; no item sums to 0 s.
+    assert_eq!(shown, ["0.3 s", "0 s", "300.00000000000006 ms"]);
+}

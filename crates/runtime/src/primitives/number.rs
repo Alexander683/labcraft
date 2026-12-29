@@ -39,17 +39,19 @@ pub fn as_i128(value: &Value) -> Option<i128> {
 }
 
 /// A real number as an `f64`: exact for an integer of up to 32 bits and for an `f32`; the nearest for a 64-bit integer.
+/// A `duration` counts as an `f64[s]` (spec 3.5).
 pub fn as_f64(value: &Value) -> Option<f64> {
     match value {
         Value::F32(x) => Some(f64::from(*x)),
         Value::F64(x) => Some(*x),
+        Value::Duration(ns) => Some(*ns as f64 / 1e9),
         other => as_i128(other).map(|x| x as f64),
     }
 }
 
 /// The value in another kind, if nothing is lost: what a widening does (3.4).
 pub fn to_kind(value: &Value, kind: NumberKind) -> Option<Value> {
-    if kind_of(value)? == kind {
+    if !matches!(value, Value::Duration(_)) && kind_of(value)? == kind {
         return Some(value.clone());
     }
     match kind {

@@ -648,6 +648,9 @@ pub struct Ide {
     /// The selections asked of the session (`view.select`), with what they asked: one refused for a name by its line is
     /// asked again without them (`@N`, commands.md 9.2, names nothing in a file that canonical form would reorder).
     selecting: Vec<(Selection, String, Reply)>,
+    /// The selections asked from `Search` (`show_use`): a missing node, terminal or element says so in user words
+    /// instead of showing a raw `view.select` command error.
+    search_selecting: Vec<(String, search::Part, Reply)>,
     /// The generation of the view in which the last of `selecting` was answered: that view can still hold the selection before it.
     selected_in: Option<u64>,
     /// The function whose canvas had the keyboard, and the widget of that canvas: the keys of the canvas act on it while
@@ -922,6 +925,7 @@ impl Ide {
             types: None,
             untyped: None,
             selecting: Vec::new(),
+            search_selecting: Vec::new(),
             selected_in: None,
             running: None,
             panel_values: None,
@@ -2219,6 +2223,7 @@ impl Ide {
         self.deleting.clear();
         self.project_tree.new_project();
         self.search = search::Search::default();
+        self.search_selecting.clear();
         self.find = None;
         self.problems.new_project();
     }
@@ -2571,6 +2576,20 @@ impl Ide {
                 } else {
                     failures.push((reply.said_in(function), format!("view.select: {}", error.message)));
                 }
+                false
+            }
+        });
+        let search = &mut self.search;
+        self.search_selecting.retain(|(function, part, reply)| match reply.take() {
+            None => true,
+            Some(Ok(_)) => {
+                *selected_in = Some(view.generation);
+                false
+            }
+            Some(Err(error)) => {
+                search.drop_coming(function);
+                let message = if error.code == "edit.unknown" { part.gone().to_owned() } else { format!("view.select: {}", error.message) };
+                failures.push((reply.said_in(function), message));
                 false
             }
         });
@@ -5070,7 +5089,10 @@ impl Ide {
         let mut params = Map::new();
         params.insert("function".to_owned(), json!(function));
         params.insert(part.selected().to_owned(), json!([name]));
-        self.run(CommandRef::with_params("view.select", Value::Object(params)), host, view, outward);
+        if let Some(host) = host {
+            let reply = host.send("view.select", Value::Object(params));
+            self.search_selecting.push((function.to_owned(), *part, reply));
+        }
         if kind == ViewKind::Diagram {
             self.search.comes(function, ((*part, name.clone()), found.arm), true, self.now);
         }

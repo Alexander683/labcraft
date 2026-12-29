@@ -672,6 +672,14 @@ fn sums_go_from_the_first_item_to_the_last() {
     assert!(matches!(Case::new(&world, vec![(i32s(&[]), ints)], vec![i32_ty]).one(Array, "sum"), Value::I32(0)));
     assert!(matches!(Case::new(&world, vec![(i32s(&[1, 2, 3]), ints)], vec![i32_ty]).one(Array, "sum"), Value::I32(6)));
     assert_eq!(Case::new(&world, vec![(i32s(&[i32::MAX, 1]), ints)], vec![i32_ty]).fault(Array, "sum"), FaultCode::OutOfRange);
+
+    let duration = world.ty(Ty::Duration);
+    let durations = world.ty(Ty::Array { element: duration, dimensions: 1 });
+    let seconds = world.number(NumberKind::F64, "s");
+    // By hand: 100 ms + 200 ms in seconds (f64) is 0.1 + 0.2 == 0.30000000000000004.
+    let times = Value::array(vec![Value::Duration(100_000_000), Value::Duration(200_000_000)]);
+    assert_eq!(f64_of(&Case::new(&world, vec![(times, durations)], vec![seconds]).one(Array, "sum")), 0.300_000_000_000_000_04);
+    assert_eq!(f64_of(&Case::new(&world, vec![(Value::array(vec![]), durations)], vec![seconds]).one(Array, "sum")), 0.0);
 }
 
 #[test]

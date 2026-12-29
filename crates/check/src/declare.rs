@@ -18,6 +18,7 @@ use labcraft_types::{
 use self::body::Primitives;
 use crate::file_name::{case_key, file_name, kept_by_windows, stem};
 use crate::load::{Library, LoadedFile, Model, Target, at, cycles, last_resort};
+use crate::nearest::{Budget as NearestBudget, fix_for, nearest_name};
 use crate::resolved::Resolved;
 use crate::{Libraries, Origin};
 
@@ -181,6 +182,31 @@ enum Lookup {
     AlreadySaid,
 }
 
+/// The built-in type names that a program can write as a type (`LC2003` suggestions).
+const LANGUAGE_TYPES: &[&str] = &[
+    "bool",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "f32",
+    "f64",
+    "c64",
+    "c128",
+    "string",
+    "bytes",
+    "timestamp",
+    "duration",
+    "error",
+    "waveform",
+    "queue",
+    "notifier",
+];
+
 /// A name that the language gives to a type (`LC2022`). `Number` is not one: it appears only as a bound.
 fn language_type(text: &str) -> Option<Lookup> {
     let number = |kind| Some(Lookup::Base(Ty::Number { kind, unit: Unit::ONE }));
@@ -297,6 +323,8 @@ struct Pass<'a> {
     type_outputs: HashMap<TyId, Arc<[TyId]>>,
     /// The libraries, by index, whose manifest says something wrong of `atomic` (`DeclaredLibrary::atomic_refused`).
     atomic_refused: HashSet<usize>,
+    /// Deterministic work budget shared by `LC2001`–`LC2004` nearest-name suggestions.
+    nearest_budget: &'a mut NearestBudget,
 }
 
 /// What the declaration of one file needs of it, made once: a file can hold millions of `use` lines and of types.
@@ -317,6 +345,7 @@ pub(crate) fn declare(
     limits: &Limits,
     report: &mut Report,
     for_run: bool,
+    nearest_budget: &mut NearestBudget,
 ) -> Declared {
     // Each library has its own limit, so the table only keeps the ceiling that a stack is sized from.
     let mut table = TypeTable::new(MAX_NESTING);
@@ -354,6 +383,7 @@ pub(crate) fn declare(
         function_outputs: HashMap::new(),
         type_outputs: HashMap::new(),
         atomic_refused: HashSet::new(),
+        nearest_budget,
     };
     pass.gather();
     pass.find_cycles();
@@ -1445,7 +1475,8 @@ impl<'a> Pass<'a> {
         match self.lookup(scope, &named.path) {
             Lookup::Unknown => {
                 if !self.only_counted(scope, Code::Lc2003, named.path.id) {
-                    self.error(scope, Code::Lc2003, format!("unknown type `{}`", text()), named.path.id);
+                    let fixes = self.nearest_type_fix(scope, &named.path, false);
+                    self.error_with(scope, Code::Lc2003, format!("unknown type `{}`", text()), named.path.id, Vec::new(), fixes);
                 }
                 TyId::ERROR
             }
@@ -1535,6 +1566,39 @@ impl<'a> Pass<'a> {
                 TyId::ERROR
             }
         }
+    }
+
+    /// Nearest-name fix for an unknown type (`LC2003`), looking at built-in and declared types reachable at `path`.
+    pub(super) fn nearest_type_fix(&mut self, scope: &Scope<'_>, path: &Path, for_struct: bool) -> Vec<Fix> {
+        let names = self.names;
+        let span = scope.model.source_map.span(path.id);
+        let suggested = match path.rest.split_last() {
+            None => {
+                let query = names.resolve(path.first);
+                let builtins: &[&str] = if for_struct { &["waveform"] } else { LANGUAGE_TYPES };
+                let declared = self.index.get(scope.library);
+                let count = builtins.len().saturating_add(declared.map_or(0, HashMap::len));
+                let own = declared.into_iter().flat_map(|map| map.keys().map(|name| names.resolve(*name)));
+                nearest_name(query, builtins.iter().copied().chain(own), count, self.nearest_budget).map(str::to_owned)
+            }
+            Some((last, head)) => {
+                let mut library_name = names.resolve(path.first).to_owned();
+                for segment in head {
+                    library_name.push('.');
+                    library_name.push_str(names.resolve(*segment));
+                }
+                let Some(Target::Library(target)) = scope.file.imports.get(&library_name) else {
+                    return Vec::new();
+                };
+                let Some(declared) = self.index.get(*target) else {
+                    return Vec::new();
+                };
+                let query = names.resolve(*last);
+                let candidates = declared.keys().map(|name| names.resolve(*name));
+                nearest_name(query, candidates, declared.len(), self.nearest_budget).map(|near| format!("{library_name}.{near}"))
+            }
+        };
+        suggested.map(|name| fix_for(name, span)).into_iter().collect()
     }
 
     /// `LC3021`: only a number has a unit.

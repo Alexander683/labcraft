@@ -30,6 +30,7 @@ mod literal;
 mod load;
 pub mod manifest;
 pub mod mask;
+mod nearest;
 pub mod outline;
 mod passed_in;
 pub mod places;
@@ -70,6 +71,12 @@ pub trait Libraries {
     /// What a host knows of the panic that was just caught, such as where it happened, which only a panic hook can see.
     fn last_panic(&self) -> Option<String> {
         None
+    }
+
+    /// The names of the libraries that this host knows for `by`, normalized with `.` between segments, for suggesting
+    /// the nearest name on `LC2004`.
+    fn known(&self, _by: Origin) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -192,6 +199,9 @@ pub struct Checked {
     /// The files of the folder given and its sub-libraries that `check` left out as the blocks of the primitives
     /// (spec A.1, A.2), by their name in reports: no program, so nothing to draw or run.
     pub block_files: Vec<String>,
+    /// Total nearest-name comparison work (`query_len * candidate_len`) spent by this check.
+    #[cfg(test)]
+    pub(crate) nearest_work: usize,
 }
 
 #[derive(Debug)]
@@ -236,8 +246,9 @@ pub fn check_for_run(root: LibrarySource, libraries: &dyn Libraries, names: &mut
 
 fn check_with(root: LibrarySource, libraries: &dyn Libraries, names: &mut Interner, limits: &Limits, for_run: bool) -> Checked {
     let mut report = Report::for_limits(limits);
-    let (mut loaded, unreadable, block_files) = load::load(root, libraries, names, limits, &mut report);
-    let mut declared = declare::declare(&mut loaded, libraries, names, limits, &mut report, for_run);
+    let mut nearest_budget = nearest::Budget::new();
+    let (mut loaded, unreadable, block_files) = load::load(root, libraries, names, limits, &mut report, &mut nearest_budget);
+    let mut declared = declare::declare(&mut loaded, libraries, names, limits, &mut report, for_run, &mut nearest_budget);
     let dependencies = load::dependency_reports(&mut loaded, unreadable);
     let mut counts = CheckCounts::default();
     let mut files = Vec::new();
@@ -331,6 +342,8 @@ fn check_with(root: LibrarySource, libraries: &dyn Libraries, names: &mut Intern
         for_run,
         cut_short: declared.cut_short,
         block_files,
+        #[cfg(test)]
+        nearest_work: nearest_budget.used(),
     }
 }
 

@@ -23,6 +23,18 @@ pub enum PrimitiveLibrary {
 }
 
 impl PrimitiveLibrary {
+    pub const ALL: &'static [PrimitiveLibrary] = &[
+        PrimitiveLibrary::Core,
+        PrimitiveLibrary::String,
+        PrimitiveLibrary::Array,
+        PrimitiveLibrary::Errors,
+        PrimitiveLibrary::Time,
+        PrimitiveLibrary::Ui,
+        PrimitiveLibrary::Bytes,
+        PrimitiveLibrary::Queue,
+        PrimitiveLibrary::Notifier,
+    ];
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "core" => Some(PrimitiveLibrary::Core),

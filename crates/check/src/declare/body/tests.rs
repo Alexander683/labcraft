@@ -933,3 +933,381 @@ fn an_unresolved_ui_call_keeps_its_element_argument_out_of_value_diagnostics() {
     assert_eq!(in_file("fn f(x: element f64) -> (y: f64) {\n    y = ui.set(element: x, value: 1.0)\n}"), ["LC2005"]);
     assert!(in_file("fn f(x: element f64) -> (y: f64) {\n    y = ui.set(x, x)\n}").contains(&"LC2001"));
 }
+
+fn apply_edits(text: &str, edits: &[Edit]) -> String {
+    let offset = |line: u32, column: u32| -> usize {
+        let mut current_line = 1_u32;
+        let mut current_col = 1_u32;
+        for (byte, ch) in text.char_indices() {
+            if current_line == line && current_col == column {
+                return byte;
+            }
+            if ch == '\n' {
+                current_line += 1;
+                current_col = 1;
+            } else {
+                current_col += 1;
+            }
+        }
+        text.len()
+    };
+    let mut ordered: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|edit| (offset(edit.span.start.line, edit.span.start.column), offset(edit.span.end.line, edit.span.end.column), edit.text.as_str()))
+        .collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = text.to_owned();
+    for (start, end, replacement) in ordered {
+        out.replace_range(start..end, replacement);
+    }
+    out
+}
+
+fn check_with(root: LibrarySource, libraries: &dyn Libraries) -> Vec<Diagnostic> {
+    let mut names = Interner::new();
+    let mut report = check(root, libraries, &mut names, &Limits::default()).report;
+    report.finish();
+    report.diagnostics().to_vec()
+}
+
+#[test]
+fn lc2001_proposes_nearest_value_and_applying_fix_passes_check() {
+    let body = "fn dyn(voltage: f64) -> (out: f64) {\n    out = voltge\n}";
+    let full = format!("labcraft 1\n\n{body}\n");
+    let found = diagnostics(&[("dyn.lcf", body)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert_eq!(diagnostic.fixes.len(), 1);
+    let fix = &diagnostic.fixes[0];
+    assert_eq!(fix.title, "did you mean `voltage`?");
+    let fixed = apply_edits(&full, &fix.edits);
+    let fixed_source = LibrarySource {
+        files: vec![SourceFile { shown: "dyn.lcf".to_owned(), content: Content::Bytes(Cow::Owned(fixed.into_bytes())) }],
+        ..LibrarySource::new(String::new(), String::new(), Origin::Project)
+    };
+    assert!(check_with(fixed_source, &Nothing).is_empty(), "applying the fix should produce a valid program");
+
+    // Enclosing structure scope, `after:`, and `[voltge]` bracket-as-value.
+    let nested = "fn f(voltage: f64, flag: bool) -> (out: f64) {\n    out = match flag {\n        true => yield voltge\n        false => yield voltage\n    }\n}";
+    let found = diagnostics(&[("f.lcf", nested)]);
+    assert_eq!(found[0].code(), Code::Lc2001);
+    assert_eq!(found[0].fixes[0].title, "did you mean `voltage`?");
+
+    let after = "fn f(voltage: f64) -> (out: f64) {\n    out = g(1, after: voltge)\n}";
+    let found = diagnostics(&[("f.lcf", after), ("g.lcf", "fn g(a: i32) -> (r: f64) {\n    r = 1.0\n}")]);
+    assert_eq!(found[0].code(), Code::Lc2001);
+    assert_eq!(found[0].fixes[0].title, "did you mean `voltage`?");
+
+    let bracket = "fn f(voltage: i32) -> (out: i32) {\n    out = takes([voltge])\n}";
+    let found = diagnostics(&[("f.lcf", bracket), ("takes.lcf", "fn takes(a: [i32]) -> (r: i32) {\n    r = 1\n}")]);
+    assert_eq!(found[0].code(), Code::Lc2001);
+    assert_eq!(found[0].fixes[0].title, "did you mean `voltage`?");
+
+    // None near enough -> no fix.
+    let far = diagnostics(&[("f.lcf", "fn f(voltage: f64) -> (out: f64) {\n    out = nowhere\n}")]);
+    assert_eq!(far[0].code(), Code::Lc2001);
+    assert!(far[0].fixes.is_empty(), "{far:?}");
+
+    // Two equally near -> no fix.
+    let tied = diagnostics(&[("f.lcf", "fn f(alpha: f64, alphe: f64) -> (out: f64) {\n    out = alpho\n}")]);
+    assert_eq!(tied[0].code(), Code::Lc2001);
+    assert!(tied[0].fixes.is_empty(), "{tied:?}");
+}
+
+#[test]
+fn lc2002_proposes_nearest_function_and_keeps_core_fix_first() {
+    struct Scpi;
+    impl Libraries for Scpi {
+        fn find(&self, name: &str, _: Origin) -> Found {
+            if name == "scpi" {
+                Found::Library(source("scpi", &[("query_f64.lcf", "fn query_f64(cmd: string) -> (v: f64) {\n    v = 1.0\n}")]))
+            } else {
+                Found::NotFound
+            }
+        }
+
+        fn known(&self, _: Origin) -> Vec<String> {
+            vec!["scpi".to_owned()]
+        }
+    }
+
+    let body = "use scpi\n\nfn dym() -> (v: f64) {\n    v = scpi.query_f46(\"MEAS?\")\n}";
+    let full = format!("labcraft 1\n\n{body}\n");
+    let found = check_with(source("", &[("dym.lcf", body)]), &Scpi);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2002);
+    assert_eq!(diagnostic.fixes.len(), 1);
+    let fix = &diagnostic.fixes[0];
+    assert_eq!(fix.title, "did you mean `scpi.query_f64`?");
+    let fixed = apply_edits(&full, &fix.edits);
+    let fixed_source = LibrarySource {
+        files: vec![SourceFile { shown: "dym.lcf".to_owned(), content: Content::Bytes(Cow::Owned(fixed.into_bytes())) }],
+        ..LibrarySource::new(String::new(), String::new(), Origin::Project)
+    };
+    assert!(check_with(fixed_source, &Scpi).is_empty(), "applying the fix should produce a valid program");
+
+    // Unqualified own-library function: near, far, tied.
+    let found = diagnostics(&[
+        ("check_voltage.lcf", "fn check_voltage(v: f64) -> (ok: bool) {\n    ok = true\n}"),
+        ("main.lcf", "fn main(v: f64) -> (ok: bool) {\n    ok = check_voltge(v)\n}"),
+    ]);
+    assert_eq!(found[0].code(), Code::Lc2002);
+    assert_eq!(found[0].fixes[0].title, "did you mean `check_voltage`?");
+
+    let far = diagnostics(&[
+        ("check_voltage.lcf", "fn check_voltage(v: f64) -> (ok: bool) {\n    ok = true\n}"),
+        ("main.lcf", "fn main(v: f64) -> (ok: bool) {\n    ok = nowhere(v)\n}"),
+    ]);
+    assert_eq!(far[0].code(), Code::Lc2002);
+    assert!(far[0].fixes.is_empty());
+
+    let tied = diagnostics(&[
+        ("alpha.lcf", "fn alpha() -> (x: i32) {\n    x = 1\n}"),
+        ("alphe.lcf", "fn alphe() -> (x: i32) {\n    x = 2\n}"),
+        ("main.lcf", "fn main() -> (x: i32) {\n    x = alpho()\n}"),
+    ]);
+    assert_eq!(tied[0].code(), Code::Lc2002);
+    assert!(tied[0].fixes.is_empty());
+
+    // Primitive library function typo.
+    let prim = diagnostics(&[("main.lcf", "use string\n\nfn main() -> (s: string) {\n    s = string.fomat(\"ok\")\n}")]);
+    assert_eq!(prim[0].code(), Code::Lc2002);
+    assert_eq!(prim[0].fixes[0].title, "did you mean `string.format`?");
+
+    // `core.` prefix fix comes first even when an own-library function is also near.
+    let core_first = diagnostics(&[
+        ("ada.lcf", "fn ada(a: i32, b: i32) -> (x: i32) {\n    x = a\n}"),
+        ("main.lcf", "fn main(a: i32) -> (x: i32) {\n    x = add(a, 1)\n}"),
+    ]);
+    assert_eq!(core_first[0].code(), Code::Lc2002);
+    assert_eq!(core_first[0].fixes.len(), 2);
+    assert_eq!(core_first[0].fixes[0].title, "Call `core.add`");
+    assert_eq!(core_first[0].fixes[1].title, "did you mean `ada`?");
+}
+
+#[test]
+fn lc2003_proposes_nearest_type_and_respects_ties_and_distance() {
+    let body = "fn f(a: strng) -> (r: string) {\n    r = a\n}";
+    let full = format!("labcraft 1\n\n{body}\n");
+    let found = diagnostics(&[("f.lcf", body)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2003);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `string`?");
+    let fixed = apply_edits(&full, &diagnostic.fixes[0].edits);
+    let fixed_source = LibrarySource {
+        files: vec![SourceFile { shown: "f.lcf".to_owned(), content: Content::Bytes(Cow::Owned(fixed.into_bytes())) }],
+        ..LibrarySource::new(String::new(), String::new(), Origin::Project)
+    };
+    assert!(check_with(fixed_source, &Nothing).is_empty());
+
+    // Own-library type in signature and in struct literal.
+    let own = diagnostics(&[
+        ("Reading.lct", "type Reading = struct { value: f64 }"),
+        ("f.lcf", "fn f(a: Reding) -> (r: Reading) {\n    r = Reding { value: 1.0 }\n}"),
+    ]);
+    assert_eq!(own.len(), 2);
+    assert_eq!(own[0].code(), Code::Lc2003);
+    assert_eq!(own[0].fixes[0].title, "did you mean `Reading`?");
+    assert_eq!(own[1].code(), Code::Lc2003);
+    assert_eq!(own[1].fixes[0].title, "did you mean `Reading`?");
+
+    // Qualified type from a dependency.
+    struct DepTypes;
+    impl Libraries for DepTypes {
+        fn find(&self, name: &str, _: Origin) -> Found {
+            if name == "dep" { Found::Library(source("dep", &[("Reading.lct", "type Reading = struct { value: f64 }")])) } else { Found::NotFound }
+        }
+    }
+    let qual = check_with(source("", &[("f.lcf", "use dep\n\nfn f(a: dep.Reding) -> () {}")]), &DepTypes);
+    assert_eq!(qual[0].code(), Code::Lc2003);
+    assert_eq!(qual[0].fixes[0].title, "did you mean `dep.Reading`?");
+
+    // None near enough -> no fix.
+    let far = diagnostics(&[("f.lcf", "fn f(a: Nowhere) -> () {}")]);
+    assert_eq!(far[0].code(), Code::Lc2003);
+    assert!(far[0].fixes.is_empty());
+
+    // Two equally near -> no fix.
+    let tied = diagnostics(&[
+        ("Alpha.lct", "type Alpha = struct { a: i32 }"),
+        ("Alphe.lct", "type Alphe = struct { a: i32 }"),
+        ("f.lcf", "fn f(a: Alpho) -> () {}"),
+    ]);
+    assert_eq!(tied[0].code(), Code::Lc2003);
+    assert!(tied[0].fixes.is_empty());
+}
+
+#[test]
+fn lc2004_proposes_nearest_library_and_respects_ties_and_distance() {
+    struct KnownLibs;
+    impl Libraries for KnownLibs {
+        fn find(&self, name: &str, _: Origin) -> Found {
+            match name {
+                "scpi" | "alpha" | "alphe" => Found::Library(source(name, &[("f.lcf", "fn f() -> () {}")])),
+                _ => Found::NotFound,
+            }
+        }
+
+        fn known(&self, _: Origin) -> Vec<String> {
+            vec!["scpi".to_owned(), "alpha".to_owned(), "alphe".to_owned()]
+        }
+    }
+
+    // Primitive library typo (`cor` -> `core`) and applying edit passes check.
+    let body = "use cor\n\nfn f(a: i32) -> (r: i32) {\n    r = a\n}";
+    let full = format!("labcraft 1\n\n{body}\n");
+    let found = check_with(source("", &[("f.lcf", body)]), &KnownLibs);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2004);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `core`?");
+    let fixed = apply_edits(&full, &diagnostic.fixes[0].edits);
+    let fixed_source = LibrarySource {
+        files: vec![SourceFile { shown: "f.lcf".to_owned(), content: Content::Bytes(Cow::Owned(fixed.into_bytes())) }],
+        ..LibrarySource::new(String::new(), String::new(), Origin::Project)
+    };
+    assert!(check_with(fixed_source, &KnownLibs).is_empty());
+
+    // Host-known library typo (`scpii` -> `scpi`).
+    let host_near = check_with(source("", &[("f.lcf", "use scpii\n\nfn f() -> () {}")]), &KnownLibs);
+    assert_eq!(host_near[0].code(), Code::Lc2004);
+    assert_eq!(host_near[0].fixes[0].title, "did you mean `scpi`?");
+
+    // Sub-library of the folder given (`benc` -> `bench`).
+    let mut root = source("", &[("f.lcf", "use benc\n\nfn f() -> () {}")]);
+    root.sub_libraries.push(source("bench", &[("measure.lcf", "fn measure() -> () {}")]));
+    let sub_near = check_with(root, &Nothing);
+    assert_eq!(sub_near[0].code(), Code::Lc2004);
+    assert_eq!(sub_near[0].fixes[0].title, "did you mean `bench`?");
+
+    // None near enough -> no fix.
+    let far = check_with(source("", &[("f.lcf", "use nowhere_at_all\n\nfn f() -> () {}")]), &KnownLibs);
+    assert_eq!(far[0].code(), Code::Lc2004);
+    assert!(far[0].fixes.is_empty());
+
+    // Two equally near -> no fix.
+    let tied = check_with(source("", &[("f.lcf", "use alpho\n\nfn f() -> () {}")]), &KnownLibs);
+    assert_eq!(tied[0].code(), Code::Lc2004);
+    assert!(tied[0].fixes.is_empty());
+}
+
+#[test]
+fn lc2001_excludes_outputs_of_current_node_and_enclosing_structures() {
+    // A node cannot feed itself with its own output (`gain2 = core.mul(gain, x)`).
+    let own_node = "use core\n\nfn t(x: f64) -> (y: f64) {\n    gain2 = core.mul(gain, x)\n    y = core.add(gain2, 1.0)\n}";
+    let found = diagnostics(&[("t.lcf", own_node)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose the node's own output: {found:?}");
+
+    // A function output bound by this line cannot feed itself either.
+    let own_output = "use core\n\nfn t(x: f64) -> (total: f64) {\n    total = core.add(totl, x)\n}";
+    let found = diagnostics(&[("t.lcf", own_output)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose the output being bound: {found:?}");
+
+    // Inside a structure (`for` and `match`), the enclosing structure's output cannot be read.
+    let enclosing_for = "use core\n\nfn t(xs: [f64]) -> (out: [f64]) {\n    total = for v in xs {\n        d = core.add(totl, v)\n        collect d\n    }\n    out = total\n}";
+    let found = diagnostics(&[("t.lcf", enclosing_for)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose enclosing for output: {found:?}");
+
+    let enclosing_match = "fn t(flag: bool) -> (out: f64) {\n    total = match flag {\n        true => yield totl\n        false => yield 0.0\n    }\n    out = total\n}";
+    let found = diagnostics(&[("t.lcf", enclosing_match)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose enclosing match output: {found:?}");
+
+    // An input sharing the name of the output being bound, and a loop carry written via `next`, remain readable.
+    let same_name_io = "use core\n\nfn t(voltage: f64) -> (voltage: f64) {\n    voltage = core.add(voltge, 1.0)\n}";
+    let found = diagnostics(&[("t.lcf", same_name_io)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `voltage`?");
+
+    let loop_carry =
+        "use core\n\nfn t(xs: [f64]) -> (out: f64) {\n    out = for v in xs, carry total = 0.0 {\n        next total = core.add(totl, v)\n    }\n}";
+    let found = diagnostics(&[("t.lcf", loop_carry)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `total`?");
+}
+
+#[test]
+fn hostile_files_with_64_char_names_stay_within_work_budget() {
+    use crate::nearest::{MAX_BUDGET, MAX_NAME_LEN};
+
+    let pad = "a".repeat(MAX_NAME_LEN - 6);
+    assert_eq!(format!("c_{pad}0000").len(), MAX_NAME_LEN);
+
+    // 1. One function with 2,000 64-letter constants and 1,000 64-letter unknown values.
+    let mut body = String::from("fn caller() -> (out: i32) {\n");
+    for i in 0..2_000 {
+        body.push_str(&format!("    c_{pad}{i:04} = {i}\n"));
+    }
+    for i in 0..1_000 {
+        body.push_str(&format!("    u_{i} = d_{pad}{i:04}\n"));
+    }
+    body.push_str(&format!("    out = c_{pad}0000\n}}"));
+    let mut names = Interner::new();
+    let mut checked = check(source("", &[("caller.lcf", &body)]), &Nothing, &mut names, &Limits::default());
+    checked.report.finish();
+    let found = checked.report.diagnostics();
+    assert!(!found.is_empty());
+    assert!(checked.nearest_work > 0, "early lookups should run");
+    assert!(checked.nearest_work <= MAX_BUDGET, "work {} exceeded MAX_BUDGET {}", checked.nearest_work, MAX_BUDGET);
+    assert!(found.iter().any(|diagnostic| !diagnostic.fixes.is_empty()), "early 64-letter typos still get fixes");
+    assert!(found.iter().any(|diagnostic| diagnostic.fixes.is_empty()), "budget caps later 64-letter lookups");
+
+    // 2. 400 sub-libraries and 3,000 unknown `use` lines with 64-letter names.
+    let mut uses_body = String::new();
+    for i in 0..3_000 {
+        uses_body.push_str(&format!("use m_{pad}{i:04}\n"));
+    }
+    uses_body.push_str("\nfn caller() -> () {}\n");
+    let mut root = source("", &[("caller.lcf", &uses_body)]);
+    for i in 0..400 {
+        let folder = format!("l_{pad}{i:04}");
+        root.sub_libraries.push(source(&folder, &[("f.lcf", "fn f() -> () {}")]));
+    }
+    let mut names = Interner::new();
+    let mut checked = check(root, &Nothing, &mut names, &Limits::default());
+    checked.report.finish();
+    let found = checked.report.diagnostics();
+    assert!(checked.nearest_work > 0, "early library lookups should run");
+    assert!(checked.nearest_work <= MAX_BUDGET, "work {} exceeded MAX_BUDGET {}", checked.nearest_work, MAX_BUDGET);
+    assert!(found.iter().any(|diagnostic| !diagnostic.fixes.is_empty()), "early 64-letter `use` typos still get fixes");
+    assert!(found.iter().any(|diagnostic| diagnostic.fixes.is_empty()), "budget caps later 64-letter `use` lookups");
+
+    // 3. Over `MAX_CANDIDATES` folders: skipped in O(1) without spending budget.
+    let mut many_uses = String::new();
+    for i in 0..5_000 {
+        many_uses.push_str(&format!("use m_{pad}{i:04}\n"));
+    }
+    many_uses.push_str("\nfn caller() -> () {}\n");
+    let mut big_root = source("", &[("caller.lcf", &many_uses)]);
+    for i in 0..5_000 {
+        let folder = format!("l_{pad}{i:04}");
+        big_root.sub_libraries.push(source(&folder, &[("f.lcf", "fn f() -> () {}")]));
+    }
+    let mut names = Interner::new();
+    let checked = check(big_root, &Nothing, &mut names, &Limits::default());
+    assert_eq!(checked.nearest_work, 0);
+
+    // 4. 2,000 60-letter constants vs. 2,000 5-letter unknown values: look cost bounds skipped candidates.
+    let pad60 = "a".repeat(60 - 6);
+    assert_eq!(format!("c_{pad60}0000").len(), 60);
+    let mut short_vs_long = String::from("fn caller() -> () {\n");
+    for i in 0..2_000 {
+        short_vs_long.push_str(&format!("    c_{pad60}{i:04} = {i}\n"));
+    }
+    for i in 0..2_000 {
+        short_vs_long.push_str(&format!("    sink(x{i:04})\n"));
+    }
+    short_vs_long.push('}');
+    let mut names = Interner::new();
+    let checked =
+        check(source("", &[("sink.lcf", "fn sink(v: i32) -> () {}"), ("caller.lcf", &short_vs_long)]), &Nothing, &mut names, &Limits::default());
+    assert_eq!(checked.nearest_work, MAX_BUDGET, "look cost must charge skipped 60-letter candidates and cap at MAX_BUDGET");
+}

@@ -13,6 +13,7 @@ use labcraft_types::{Code, Diagnostic, Frozen, Interner, Limits, Name, Related, 
 use crate::file_name::{case_key, kept_by_windows};
 use crate::manifest::{Manifest, UserManifest, shown as manifest_shown};
 use crate::mask::Mask;
+use crate::nearest::{Budget as NearestBudget, fix_for, nearest_name};
 use crate::primitives::PrimitiveLibrary;
 use crate::{Content, DependencyReport, Found, Libraries, LibrarySource, Origin, ReadFile, SourceFile};
 
@@ -102,6 +103,7 @@ pub(crate) fn load(
     names: &mut Interner,
     limits: &Limits,
     report: &mut Report,
+    nearest_budget: &mut NearestBudget,
 ) -> (Vec<Library>, Vec<DependencyReport>, Vec<String>) {
     let mut loader = Loader {
         libraries,
@@ -110,7 +112,10 @@ pub(crate) fn load(
         report,
         loaded: Vec::new(),
         project: HashMap::new(),
+        project_libraries: None,
         found: HashMap::new(),
+        known: HashMap::new(),
+        nearest_budget,
         unreadable: Vec::new(),
         block_files: Vec::new(),
     };
@@ -145,7 +150,11 @@ struct Loader<'a> {
     /// The sub-libraries of the folder given, by their path from it, with `/` between segments: a folder can hold a `.`
     /// in its name, and is then no library that a `use` can name.
     project: HashMap<String, usize>,
+    /// Dotted names of the project sub-libraries reachable by `use`, built once on first unknown `use`.
+    project_libraries: Option<Vec<String>>,
     found: HashMap<(String, Origin), Target>,
+    known: HashMap<Origin, Vec<String>>,
+    nearest_budget: &'a mut NearestBudget,
     unreadable: Vec<DependencyReport>,
     /// The files of the folder given and its sub-libraries left out as blocks of primitives (spec A.1, A.2).
     block_files: Vec<String>,
@@ -502,7 +511,11 @@ impl Loader<'_> {
                     let message = format!(
                         "unknown library `{name}`: no primitive, sub-folder of the folder given, folder of a `--lib-path` or library shipped with LabCraft has this name"
                     );
-                    say(sink, checked, at(Code::Lc2004, message, shown, map, line.path.id));
+                    let mut diagnostic = at(Code::Lc2004, message, shown, map, line.path.id);
+                    if let Some(suggested) = self.nearest_library(&name, checked, origin) {
+                        diagnostic.fixes.push(fix_for(suggested, map.span(line.path.id)));
+                    }
+                    say(sink, checked, diagnostic);
                 }
                 Target::Primitive | Target::Unreadable => {}
             }
@@ -514,6 +527,24 @@ impl Loader<'_> {
     fn joined(&self, segments: &[Name], separator: &str) -> String {
         let texts: Vec<&str> = segments.iter().map(|segment| self.names.resolve(*segment)).collect();
         texts.join(separator)
+    }
+
+    fn nearest_library(&mut self, name: &str, checked: bool, origin: Origin) -> Option<String> {
+        if !self.nearest_budget.can_search(name) {
+            return None;
+        }
+        let host = self.known.entry(origin).or_insert_with(|| self.libraries.known(origin));
+        let project = if checked {
+            self.project_libraries
+                .get_or_insert_with(|| self.project.keys().filter(|path| !path.contains('.')).map(|path| path.replace('/', ".")).collect())
+                .as_slice()
+        } else {
+            &[]
+        };
+        let primitives = PrimitiveLibrary::ALL.iter().map(|library| library.as_str());
+        let count = PrimitiveLibrary::ALL.len().saturating_add(project.len()).saturating_add(host.len());
+        let candidates = primitives.chain(project.iter().map(String::as_str)).chain(host.iter().map(String::as_str));
+        nearest_name(name, candidates, count, self.nearest_budget).map(str::to_owned)
     }
 
     /// The rules of `docs/cli.md`, section 3, in order: the first match wins. Only what is in the folder given sees the
@@ -1114,7 +1145,7 @@ fn f() -> (n: i32) {
         });
         let loaded = |lines: &[&str]| {
             let root = library("", vec![file("f.lcf", &uses(lines))]);
-            load(root, &libraries, &mut Interner::new(), &Limits::default(), &mut Report::new(10)).0.len()
+            load(root, &libraries, &mut Interner::new(), &Limits::default(), &mut Report::new(10), &mut NearestBudget::new()).0.len()
         };
         assert_eq!(loaded(&["scpi", "visa"]), 3);
         assert_eq!(loaded(&["visa", "scpi"]), 3);

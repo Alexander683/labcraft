@@ -20,6 +20,7 @@ use labcraft_types::{Code, Diagnostic, Edit, Fix, Interner, LibraryId, Name, Nod
 
 use super::{DeclaredFunction, DeclaredLibrary, DeclaredType, Pass, Scope, add_use, path_text, unit_mistake, unit_of};
 use crate::load::{Target, at, cycles, last_resort};
+use crate::nearest::{fix_for, nearest_name};
 
 use crate::primitives::{PRIMITIVES, ParamKind, Primitive, PrimitiveLibrary};
 use crate::resolved::{Meaning, Resolved, ResolvedCall, Terminal};
@@ -99,6 +100,7 @@ impl Callable {
 pub(super) struct Primitives {
     table: HashMap<(PrimitiveLibrary, Name), Rc<Callable>>,
     signatures: HashMap<(PrimitiveLibrary, Name), &'static Primitive>,
+    by_library: HashMap<PrimitiveLibrary, Vec<&'static str>>,
     core: HashSet<Name>,
 }
 
@@ -106,6 +108,7 @@ impl Primitives {
     pub(super) fn new(names: &mut Interner) -> Self {
         let mut table = HashMap::with_capacity(PRIMITIVES.len());
         let mut signatures = HashMap::with_capacity(PRIMITIVES.len());
+        let mut by_library: HashMap<PrimitiveLibrary, Vec<&'static str>> = HashMap::new();
         let mut core = HashSet::new();
         for primitive in PRIMITIVES {
             let name = names.intern(primitive.name);
@@ -114,11 +117,16 @@ impl Primitives {
             let callable = Callable::new(params, primitive.outputs.map(<[&str]>::len), primitive.open, Some(primitive.variables.names.len()), false);
             table.insert((primitive.library, name), Rc::new(callable));
             signatures.insert((primitive.library, name), primitive);
+            by_library.entry(primitive.library).or_default().push(primitive.name);
             if primitive.library == PrimitiveLibrary::Core {
                 core.insert(name);
             }
         }
-        Primitives { table, signatures, core }
+        Primitives { table, signatures, by_library, core }
+    }
+
+    fn names_in(&self, library: PrimitiveLibrary) -> &[&'static str] {
+        self.by_library.get(&library).map_or(&[], Vec::as_slice)
     }
 
     fn get(&self, library: PrimitiveLibrary, name: Name) -> Option<Rc<Callable>> {
@@ -1139,7 +1147,8 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             super::Lookup::Declared(index) => self.pass.resolved.get(index).copied().flatten(),
             super::Lookup::Unknown => {
                 let text = path_text(&literal.path, self.names());
-                self.say(Code::Lc2003, format!("unknown type `{text}`"), literal.path.id);
+                let fixes = self.pass.nearest_type_fix(&scope, &literal.path, true);
+                self.say_with(Code::Lc2003, format!("unknown type `{text}`"), literal.path.id, Vec::new(), fixes);
                 return;
             }
             super::Lookup::NotImported(library) => {
@@ -1426,7 +1435,14 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             }
             Named::NoFunction(library) => {
                 let text = path_text(path, names);
-                self.say(Code::Lc2002, format!("unknown function `{text}`: the library `{library}` has no such function"), path.id);
+                let fixes = self.nearest_function_fix(path, Some(&library));
+                self.say_with(
+                    Code::Lc2002,
+                    format!("unknown function `{text}`: the library `{library}` has no such function"),
+                    path.id,
+                    Vec::new(),
+                    fixes,
+                );
             }
             Named::IsType => {
                 let text = path_text(path, names);
@@ -1435,9 +1451,13 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             Named::NotImported { library, known: true } => self.report_not_imported(library, path.id),
             Named::NotImported { library, known: false } => {
                 let message = format!("{}, unless `{library}` is a library, which this file does not import", unknown(path));
-                self.say(Code::Lc2001, message, path.id);
+                let fixes = self.nearest_value_fix(path.first, &path.rest, path.id);
+                self.say_with(Code::Lc2001, message, path.id, Vec::new(), fixes);
             }
-            Named::Unknown => self.say(Code::Lc2001, unknown(path), path.id),
+            Named::Unknown => {
+                let fixes = self.nearest_value_fix(path.first, &path.rest, path.id);
+                self.say_with(Code::Lc2001, unknown(path), path.id, Vec::new(), fixes);
+            }
             Named::AlreadySaid => {}
         }
     }
@@ -1459,10 +1479,13 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
                         Named::AlreadySaid => {}
                         _ => {
                             let text = self.text(*name);
-                            self.say(
+                            let fixes = self.nearest_value_fix(*name, &[], unit.id);
+                            self.say_with(
                                 Code::Lc2001,
                                 format!("unknown value `{text}`: this parameter takes a value, so `[{text}]` is an array of one (R-5)"),
                                 id,
+                                Vec::new(),
+                                fixes,
                             );
                         }
                     }
@@ -1561,7 +1584,14 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             }
             Named::NoFunction(library) => {
                 let text = path_text(path, names);
-                self.say(Code::Lc2002, format!("unknown function `{text}`: the library `{library}` has no such function"), path.id);
+                let fixes = self.nearest_function_fix(path, Some(&library));
+                self.say_with(
+                    Code::Lc2002,
+                    format!("unknown function `{text}`: the library `{library}` has no such function"),
+                    path.id,
+                    Vec::new(),
+                    fixes,
+                );
             }
             Named::NotImported { library, known: true } => self.report_not_imported(library, path.id),
             Named::AlreadySaid => {}
@@ -1670,7 +1700,14 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             }
             Named::NoFunction(library) => {
                 let text = path_text(&call.callee, self.names());
-                self.say(Code::Lc2002, format!("unknown function `{text}`: the library `{library}` has no such function"), call.callee.id);
+                let fixes = self.nearest_function_fix(&call.callee, Some(&library));
+                self.say_with(
+                    Code::Lc2002,
+                    format!("unknown function `{text}`: the library `{library}` has no such function"),
+                    call.callee.id,
+                    Vec::new(),
+                    fixes,
+                );
                 self.bind_nothing(call, type_args);
             }
             Named::IsType => {
@@ -1722,7 +1759,63 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             }
             fixes.push(Fix { title: format!("Call `{qualified}`"), edits });
         }
+        if path.rest.is_empty() {
+            fixes.extend(self.nearest_function_fix(path, None));
+        }
         self.say_with(Code::Lc2002, format!("unknown function `{text}`"), path.id, Vec::new(), fixes);
+    }
+
+    /// Nearest-name fix for an unknown value (`LC2001`), scanning only values readable in the current scope.
+    fn nearest_value_fix(&mut self, first: Name, rest: &[Name], span_id: Id) -> Vec<Fix> {
+        let names = self.pass.names;
+        let query = names.resolve(first);
+        let candidates = self.values.keys().map(|name| names.resolve(*name));
+        let Some(near) = nearest_name(query, candidates, self.values.len(), &mut self.pass.nearest_budget) else {
+            return Vec::new();
+        };
+        let suggested = if rest.is_empty() {
+            near.to_owned()
+        } else {
+            let mut full = near.to_owned();
+            for segment in rest {
+                full.push('.');
+                full.push_str(names.resolve(*segment));
+            }
+            full
+        };
+        vec![fix_for(suggested, self.scope.model.source_map.span(span_id))]
+    }
+
+    /// Nearest-name fix for an unknown function (`LC2002`), scanning the named library or the checked library.
+    fn nearest_function_fix(&mut self, path: &Path, library: Option<&str>) -> Vec<Fix> {
+        let names = self.pass.names;
+        let span = self.scope.model.source_map.span(path.id);
+        let suggested = match library {
+            Some(library_name) => {
+                let Some(last) = path.rest.last() else {
+                    return Vec::new();
+                };
+                let query = names.resolve(*last);
+                let near = match self.scope.file.imports.get(library_name).copied() {
+                    Some(Target::Primitive) => PrimitiveLibrary::from_name(library_name).and_then(|primitive| {
+                        let pool = self.context.primitives.names_in(primitive);
+                        nearest_name(query, pool.iter().copied(), pool.len(), &mut self.pass.nearest_budget)
+                    }),
+                    Some(Target::Library(target)) => self.context.declared.get(target).and_then(|declared| {
+                        let candidates = declared.functions.keys().map(|name| names.resolve(*name));
+                        nearest_name(query, candidates, declared.functions.len(), &mut self.pass.nearest_budget)
+                    }),
+                    _ => None,
+                };
+                near.map(|near| format!("{library_name}.{near}"))
+            }
+            None => self.context.declared.get(self.scope.library).and_then(|declared| {
+                let query = names.resolve(path.first);
+                let candidates = declared.functions.keys().map(|name| names.resolve(*name));
+                nearest_name(query, candidates, declared.functions.len(), &mut self.pass.nearest_budget).map(str::to_owned)
+            }),
+        };
+        suggested.map(|name| fix_for(name, span)).into_iter().collect()
     }
 
     /// The arguments of a call that an error left unbound still read their names. A unit in brackets says nothing, as it
@@ -2004,7 +2097,8 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
                     Some(value) => self.resolved.set(path.id, Meaning::Value(value.id)),
                     None => {
                         let text = path_text(path, self.names());
-                        self.say(Code::Lc2001, format!("unknown value `{text}` in `after:`"), path.id);
+                        let fixes = if path.rest.is_empty() { self.nearest_value_fix(path.first, &[], path.id) } else { Vec::new() };
+                        self.say_with(Code::Lc2001, format!("unknown value `{text}` in `after:`"), path.id, Vec::new(), fixes);
                     }
                 },
                 OrderRef::Value(other) => {

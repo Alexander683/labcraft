@@ -13,6 +13,7 @@ use labcraft_types::{Code, Diagnostic, Frozen, Interner, Limits, Name, Related, 
 use crate::file_name::{case_key, kept_by_windows};
 use crate::manifest::{Manifest, UserManifest, shown as manifest_shown};
 use crate::mask::Mask;
+use crate::nearest::{Budget as NearestBudget, fix_for, nearest_name};
 use crate::primitives::PrimitiveLibrary;
 use crate::{Content, DependencyReport, Found, Libraries, LibrarySource, Origin, ReadFile, SourceFile};
 
@@ -111,6 +112,8 @@ pub(crate) fn load(
         loaded: Vec::new(),
         project: HashMap::new(),
         found: HashMap::new(),
+        known: HashMap::new(),
+        nearest_budget: NearestBudget::new(),
         unreadable: Vec::new(),
         block_files: Vec::new(),
     };
@@ -146,6 +149,8 @@ struct Loader<'a> {
     /// in its name, and is then no library that a `use` can name.
     project: HashMap<String, usize>,
     found: HashMap<(String, Origin), Target>,
+    known: HashMap<Origin, Vec<String>>,
+    nearest_budget: NearestBudget,
     unreadable: Vec<DependencyReport>,
     /// The files of the folder given and its sub-libraries left out as blocks of primitives (spec A.1, A.2).
     block_files: Vec<String>,
@@ -502,7 +507,11 @@ impl Loader<'_> {
                     let message = format!(
                         "unknown library `{name}`: no primitive, sub-folder of the folder given, folder of a `--lib-path` or library shipped with LabCraft has this name"
                     );
-                    say(sink, checked, at(Code::Lc2004, message, shown, map, line.path.id));
+                    let mut diagnostic = at(Code::Lc2004, message, shown, map, line.path.id);
+                    if let Some(suggested) = self.nearest_library(&name, checked, origin) {
+                        diagnostic.fixes.push(fix_for(suggested, map.span(line.path.id)));
+                    }
+                    say(sink, checked, diagnostic);
                 }
                 Target::Primitive | Target::Unreadable => {}
             }
@@ -514,6 +523,16 @@ impl Loader<'_> {
     fn joined(&self, segments: &[Name], separator: &str) -> String {
         let texts: Vec<&str> = segments.iter().map(|segment| self.names.resolve(*segment)).collect();
         texts.join(separator)
+    }
+
+    fn nearest_library(&mut self, name: &str, checked: bool, origin: Origin) -> Option<String> {
+        let host = self.known.entry(origin).or_insert_with(|| self.libraries.known(origin));
+        let primitives = PrimitiveLibrary::ALL.iter().map(|library| library.as_str());
+        let project: Vec<String> =
+            if checked { self.project.keys().filter(|path| !path.contains('.')).map(|path| path.replace('/', ".")).collect() } else { Vec::new() };
+        let count = PrimitiveLibrary::ALL.len().saturating_add(project.len()).saturating_add(host.len());
+        let candidates = primitives.chain(project.iter().map(String::as_str)).chain(host.iter().map(String::as_str));
+        nearest_name(name, candidates, count, &mut self.nearest_budget).map(str::to_owned)
     }
 
     /// The rules of `docs/cli.md`, section 3, in order: the first match wins. Only what is in the folder given sees the

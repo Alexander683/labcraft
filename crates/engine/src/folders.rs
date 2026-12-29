@@ -404,6 +404,51 @@ impl Libraries for Host<'_> {
     fn last_panic(&self) -> Option<String> {
         Some(last_panic())
     }
+
+    fn known(&self, by: Origin) -> Vec<String> {
+        let mut names: Vec<String> = self.shipped.libraries().iter().map(|library| library.name.to_owned()).collect();
+        if by == Origin::Project {
+            let mut remaining = 256_usize;
+            for lib_path in self.lib_paths {
+                collect_known_libraries(self.ws, lib_path, String::new(), 0, &mut names, &mut remaining);
+            }
+        }
+        names
+    }
+}
+
+/// Bounded scan of a `--lib-path` folder for libraries that `use` can name, for `LC2004` suggestions.
+fn collect_known_libraries(ws: &dyn Workspace, folder: &Path, prefix: String, depth: usize, out: &mut Vec<String>, remaining: &mut usize) {
+    if depth >= 4 || *remaining == 0 {
+        return;
+    }
+    let mut sub_folders: Vec<(String, PathBuf)> = Vec::new();
+    let mut has_program = false;
+    let _ = ws.read_dir(folder, &mut |entry| {
+        let Ok(entry) = entry else { return };
+        let Ok(kind) = entry.kind else { return };
+        let text = entry.name.to_string_lossy();
+        match kind {
+            Kind::File if text.ends_with(".lcf") || text.ends_with(".lct") => has_program = true,
+            Kind::Folder if !text.starts_with('.') && !text.contains('.') => {
+                let segment = normalize(&text).into_owned();
+                let next = if prefix.is_empty() { segment } else { format!("{prefix}.{segment}") };
+                sub_folders.push((next, folder.join(&entry.name)));
+            }
+            _ => {}
+        }
+    });
+    if !prefix.is_empty() && has_program {
+        out.push(prefix);
+    }
+    sub_folders.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (next, path) in sub_folders {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        collect_known_libraries(ws, &path, next, depth + 1, out, remaining);
+    }
 }
 
 impl Host<'_> {
@@ -558,5 +603,28 @@ mod tests {
         // The walk cannot list `libs/helpers`, and the lookup of `helpers` cannot either: one place, said once.
         assert_eq!(unreadable(&checked), ["libs/helpers"]);
         assert_eq!(unreadable(&run.report), unreadable(&checked));
+    }
+
+    #[test]
+    fn lc2004_suggests_shipped_and_lib_path_libraries() {
+        let memory = Memory::new();
+        memory.put("/p/uses.lcf", "labcraft 1\n\nuse helprs\nuse scpii\n\nfn uses() -> () {}\n");
+        memory.put("/p/libs/helpers/twice.lcf", "labcraft 1\n\nfn twice(x: f64) -> (y: f64) {\n    y = x\n}\n");
+        let shipped = Shipped::new(vec![crate::shipped::ShippedLibrary {
+            name: "scpi",
+            manifest: "name = \"scpi\"\n",
+            files: vec![crate::shipped::ShippedFile { name: "query_f64.lcf", bytes: b"labcraft 1\n\nfn query_f64() -> () {}\n" }],
+            simulations: Vec::new(),
+        }]);
+        let (root, lib_paths, limits) = (PathBuf::from("/p"), [PathBuf::from("/p/libs")], Limits::default());
+        let folders = Folders { folders: std::slice::from_ref(&root), lib_paths: &lib_paths, current: Some(root.clone()), limits: &limits };
+        let (checked, _) = check_folders(&memory, &shipped, &folders);
+        let titles: Vec<&str> = checked
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == Code::Lc2004)
+            .filter_map(|diagnostic| diagnostic.fixes.first().map(|fix| fix.title.as_str()))
+            .collect();
+        assert_eq!(titles, ["did you mean `helpers`?", "did you mean `scpi`?"]);
     }
 }

@@ -30,6 +30,7 @@ mod literal;
 mod load;
 pub mod manifest;
 pub mod mask;
+mod nearest;
 pub mod outline;
 mod passed_in;
 pub mod places;
@@ -70,6 +71,12 @@ pub trait Libraries {
     /// What a host knows of the panic that was just caught, such as where it happened, which only a panic hook can see.
     fn last_panic(&self) -> Option<String> {
         None
+    }
+
+    /// The names of the libraries that this host knows for `by`, normalized with `.` between segments, for suggesting
+    /// the nearest name on `LC2004`.
+    fn known(&self, _by: Origin) -> Vec<String> {
+        Vec::new()
     }
 }
 

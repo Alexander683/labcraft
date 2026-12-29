@@ -287,9 +287,10 @@ SolidCraft's `mcp setup`):
   program, other arguments, a `labcraft-cli` without a folder, found on the `PATH`) is the user's, and stays as
   written.
 - **What it says**: a line for each client found (added, set up already, path updated, left as written, or nothing
-  written and why), and for each client named with `--client` that is not found; then, when it wrote, that those
-  clients must be quit and started again, since one left open may write its file again without the entry; with none
-  found, which it looked for.
+  written and why), and for each client named with `--client` that is not found; when an entry is replaced, the line
+  names the `labcraft-cli` path it ran before, and when an existing file is modified (added or replaced), it notes the
+  `NAME.bak` copy kept beside it. Then, when it wrote, that those clients must be quit and started again, since one left
+  open may write its file again without the entry; with none found, which it looked for.
   `--dry-run` says what it would do and writes nothing. Exit codes: 0; 1 when a client could not be set up (its file
   does not read, changed meanwhile, or could not be written); 2 for wrong usage, as in [cli.md](cli.md), section 1.
 - **By hand**, for a client not listed: a server on stdio whose command is the full path of `labcraft-cli` and whose

@@ -123,30 +123,37 @@ fn main() -> ExitCode {
     match (command.to_str(), rest) {
         (Some("version"), []) => stdout(&format!("labcraft-cli {}\n", env!("CARGO_PKG_VERSION"))),
         (Some("--help"), []) => stdout(USAGE),
+        (Some("fmt"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("fmt"), _) => match args::parse_fmt(rest) {
             Ok(options) => run_fmt(&options),
             Err(message) => usage_error(&message),
         },
+        (Some("check"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("check"), _) => match args::parse_check(rest).and_then(|options| args::refuse_files(&options).map(|()| options)) {
             Ok(options) => run_check(&options),
             Err(message) => usage_error(&message),
         },
+        (Some("diagram"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("diagram"), _) => match args::parse_diagram(rest).and_then(|options| args::refuse_files(&options.check).map(|()| options)) {
             Ok(options) => run_diagram(&options),
             Err(message) => usage_error(&message),
         },
+        (Some("run"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("run"), _) => match args::parse_run(rest).and_then(|options| args::refuse_a_file_as_folder(&options).map(|()| options)) {
             Ok(options) => run_run(&options),
             Err(message) => usage_error(&message),
         },
+        (Some("mcp"), [setup, rest @ ..]) if setup == "setup" && args::asks_for_help(rest) => stdout(USAGE),
         (Some("mcp"), [setup, rest @ ..]) if setup == "setup" => match args::parse_setup(rest) {
             Ok(options) => run_setup(&options),
             Err(message) => usage_error(&message),
         },
+        (Some("mcp"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("mcp"), _) => match args::parse_mcp(rest).and_then(|options| mcp::start(&options)) {
             Ok(started) => on_the_stack_of_the_work(|| mcp::serve_started(started), mcp::internal_failure),
             Err(message) => usage_error(&message),
         },
+        (Some("exec"), _) if args::asks_for_help(rest) => stdout(USAGE),
         (Some("exec"), _) => match args::parse_exec(rest) {
             Ok(options) => run_exec(&options),
             Err(message) => usage_error(&message),

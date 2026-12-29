@@ -9,6 +9,19 @@ use std::slice::Iter;
 use labcraft_diagram::Theme;
 use labcraft_types::{Limits, MAX_FILE_SIZE, MAX_NESTING};
 
+/// Whether `--help` appears before any `--` separator (`docs/cli.md`, section 1).
+pub fn asks_for_help(args: &[OsString]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug)]
 pub struct FmtOptions {
     pub check: bool,

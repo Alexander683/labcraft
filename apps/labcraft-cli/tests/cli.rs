@@ -17,6 +17,42 @@ fn version_and_help_succeed_on_stdout() {
 }
 
 #[test]
+fn help_after_any_command_prints_the_usage_and_exits_0() {
+    let usage = cli(&["--help"]).stdout;
+    let cases: &[&[&str]] = &[
+        &["fmt", "--help"],
+        &["fmt", "--check", "--help"],
+        &["fmt", "--nonsense", "--help"],
+        &["check", "--help"],
+        &["check", "--deny-warnings", "--help"],
+        &["diagram", "--help"],
+        &["diagram", "--svg", "--out", "out", "--help"],
+        &["run", "--help"],
+        &["run", "--real-time", "--help"],
+        &["mcp", "--help"],
+        &["mcp", "--project", "somewhere", "--help"],
+        &["mcp", "setup", "--help"],
+        &["mcp", "setup", "--dry-run", "--help"],
+        &["mcp", "setup", "--nonsense", "--help"],
+        &["exec", "--help"],
+        &["exec", "node.add", "--help"],
+    ];
+    for args in cases {
+        let output = cli(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(output.stdout, usage, "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn help_after_double_dash_stays_a_path() {
+    let output = cli(&["fmt", "--", "--help"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&output.stdout).starts_with("usage:"));
+}
+
+#[test]
 fn wrong_usage_is_exit_2_with_nothing_on_stdout() {
     let cases: &[&[&str]] = &[
         &[],

@@ -175,13 +175,14 @@ impl Env {
 }
 
 /// What setup did, or would do, to the entry of one client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    Added,
+    /// The entry was added (`had_file`: a file was there already, so a `.bak` copy is kept beside it).
+    Added { had_file: bool },
     /// The entry runs this `labcraft-cli` already.
     Unchanged,
-    /// The entry ran a `labcraft-cli` from elsewhere: it runs this one now.
-    Updated,
+    /// The entry ran another `labcraft-cli` (`was`), and now runs this one.
+    Updated { was: String },
     /// The entry is the user's (another program, other arguments): left as it is.
     Theirs,
 }
@@ -195,13 +196,28 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn backup_note(&self) -> String {
+        let name = self.file.file_name().map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
+        format!(" (the file as it was is kept beside it, as {name}.bak)")
+    }
+
     /// Its line in what `setup` says.
     pub fn line(&self, dry_run: bool) -> String {
         let file = self.file.display();
         let would = if dry_run { "would " } else { "" };
         let did = match &self.done {
-            Ok(Change::Added) => format!("{would}add `{ENTRY}` to {file}"),
-            Ok(Change::Updated) => format!("{would}make `{ENTRY}` run this labcraft-cli, in {file}"),
+            Ok(Change::Added { had_file }) => {
+                let bak = if *had_file { self.backup_note() } else { String::new() };
+                format!("{would}add `{ENTRY}` to {file}{bak}")
+            }
+            Ok(Change::Updated { was }) => {
+                let bak = self.backup_note();
+                if dry_run {
+                    format!("would change `{ENTRY}`, which runs {was}, to run this labcraft-cli, in {file}{bak}")
+                } else {
+                    format!("changed `{ENTRY}`, which ran {was}, to run this labcraft-cli, in {file}{bak}")
+                }
+            }
             Ok(Change::Unchanged) => format!("`{ENTRY}` is set up already, in {file}"),
             Ok(Change::Theirs) => format!("`{ENTRY}` is left as you wrote it (it is not a plain entry of labcraft-cli), in {file}"),
             Err(why) => format!("nothing written: {why}"),
@@ -238,7 +254,7 @@ pub fn report(outcomes: &[Outcome], clients: &[Client], dry_run: bool) -> String
     for client in clients.iter().filter(|client| !outcomes.iter().any(|outcome| outcome.client == **client)) {
         text.push_str(&format!("{}: not found on this computer\n", client.label()));
     }
-    if !dry_run && outcomes.iter().any(|outcome| matches!(outcome.done, Ok(Change::Added | Change::Updated))) {
+    if !dry_run && outcomes.iter().any(|outcome| matches!(outcome.done, Ok(Change::Added { .. } | Change::Updated { .. }))) {
         text.push_str("Quit and start again those clients (one left open may write its file again without the entry), then start one in the folder of a project: its agent works there, in the window of that project when one shows it.\n");
     }
     text
@@ -280,7 +296,7 @@ fn judge(command: Option<String>, args: Option<Vec<String>>, exe: &str) -> Chang
         return Change::Theirs;
     }
     let name = command.rsplit(['/', '\\']).next().unwrap_or(&command).to_ascii_lowercase();
-    if name.strip_suffix(".exe").unwrap_or(&name) == "labcraft-cli" { Change::Updated } else { Change::Theirs }
+    if name.strip_suffix(".exe").unwrap_or(&name) == "labcraft-cli" { Change::Updated { was: command } } else { Change::Theirs }
 }
 
 /// Reads the file, edits it, and writes it when it changes and has not changed meanwhile.
@@ -292,6 +308,10 @@ fn configure(client: Client, file: &Path, exe: &str, dry_run: bool) -> Result<Ch
     let before = read(file)?;
     let mut text = before.clone().unwrap_or_default();
     let change = if client == Client::Codex { edit_toml(&mut text, exe) } else { edit_json(&mut text, client, exe) }?;
+    let change = match change {
+        Change::Added { .. } => Change::Added { had_file: before.is_some() },
+        other => other,
+    };
     if dry_run || before.as_deref() == Some(text.as_str()) {
         return Ok(change);
     }
@@ -334,19 +354,19 @@ fn edit_json(text: &mut String, client: Client, exe: &str) -> Result<Change, Str
     let key = client.servers_key();
     if text.trim().is_empty() {
         *text = serde_json::to_string_pretty(&json!({ key: { ENTRY: client.entry(exe) } })).unwrap_or_default() + "\n";
-        return Ok(Change::Added);
+        return Ok(Change::Added { had_file: false });
     }
     let root = jsonc::root(text)?;
     let servers = match root.get(key) {
         Some(member) => jsonc::object_of(text, member).ok_or_else(|| format!("its `{key}` is not an object"))??,
         None => {
             jsonc::insert(text, &root, key, &json!({ ENTRY: client.entry(exe) }));
-            return Ok(Change::Added);
+            return Ok(Change::Added { had_file: true });
         }
     };
     let Some(entry) = servers.get(ENTRY) else {
         jsonc::insert(text, &servers, ENTRY, &client.entry(exe));
-        return Ok(Change::Added);
+        return Ok(Change::Added { had_file: true });
     };
     let Some(Ok(fields)) = jsonc::object_of(text, entry) else { return Ok(Change::Theirs) };
     let Some(command) = fields.get("command") else { return Ok(Change::Theirs) };
@@ -363,7 +383,7 @@ fn edit_json(text: &mut String, client: Client, exe: &str) -> Result<Change, Str
         (program, command.value.clone(), fields.get("args").and_then(|args| jsonc::strings(text, args.value.clone())))
     };
     let change = judge(Some(program), args, exe);
-    if change == Change::Updated {
+    if matches!(change, Change::Updated { .. }) {
         jsonc::replace(text, at, &json!(exe));
     }
     Ok(change)
@@ -406,15 +426,16 @@ fn edit_toml(text: &mut String, exe: &str) -> Result<Change, String> {
             added.push_str(&format!("[{key}.{ENTRY}]{newline}command = {quoted}{newline}args = [\"mcp\"]{newline}"));
             match entry_of(&added) {
                 Ok(Some((Some(command), Some(args), _))) if command == exe && args == ARGS => {
+                    let had_file = !text.trim().is_empty();
                     *text = added;
-                    Ok(Change::Added)
+                    Ok(Change::Added { had_file })
                 }
                 _ => Err(format!("its `{key}` cannot take a table `[{key}.{ENTRY}]` after it: add the entry by hand")),
             }
         }
         Some((command, args, span)) => {
             let change = judge(command, args, exe);
-            if change == Change::Updated {
+            if matches!(change, Change::Updated { .. }) {
                 let Some(span) = span else { return Ok(Change::Theirs) };
                 text.replace_range(span.start + bom..span.end + bom, &quoted);
             }

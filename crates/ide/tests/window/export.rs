@@ -14,6 +14,46 @@ fn says(harness: &Harness<'_, State>, text: &str) -> bool {
     harness.query_all_by_label_contains(text).next().is_some()
 }
 
+/// The color of the circle of a choice not taken, of the box and of the outline of a button, in the order drawn.
+fn edges(shape: &egui::Shape, found: &mut Vec<egui::Color32>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| edges(shape, found)),
+        egui::Shape::Circle(circle) if circle.stroke.width > 0.0 => found.push(circle.stroke.color),
+        egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => found.push(rect.stroke.color),
+        _ => {}
+    }
+}
+
+/// The circles, the box and the buttons of a dialog have an edge that is seen on its ground, in the dark theme too.
+#[test]
+fn the_controls_of_a_dialog_have_an_edge_that_is_seen() {
+    use kit_shell::theme::{Look, Tokens};
+    /// The name of its pictures, the way to it in the menus, and its controls.
+    type Dialog = (&'static str, &'static [&'static str], &'static [(&'static str, Role)]);
+    let dialogs: [Dialog; 2] = [
+        ("export", &["File", ENTRY], &[("SVG", Role::RadioButton), ("Cancel", Role::Button), ("Export…", Role::Button)]),
+        ("about", &["Help", "About LabCraft"], &[("See it on the web", Role::Button), ("Close", Role::Button)]),
+    ];
+    for theme in ["light", "dark"] {
+        for (name, path, controls) in dialogs {
+            let mut harness = harness_with(fake(), prefs_with("appearance.theme", json!(theme)));
+            open(&mut harness, path);
+            shot(&mut harness, &format!("{name}-{theme}"));
+            let tokens = Tokens::new(Look::Studio, theme == "dark");
+            for (label, role) in controls {
+                let control = with_role(&harness, label, *role).unwrap().rect().expand(1.0);
+                let mut found = Vec::new();
+                for clipped in &harness.output().shapes {
+                    if control.contains_rect(clipped.shape.visual_bounding_rect()) {
+                        edges(&clipped.shape, &mut found);
+                    }
+                }
+                assert!(found.contains(&tokens.edge), "{label}, {theme}: {found:?}");
+            }
+        }
+    }
+}
+
 /// The format and the theme chosen are kept for the next export, and no run is shown here, so its values are greyed.
 #[test]
 fn the_dialog_asks_the_app_for_the_picture_of_the_function_shown() {

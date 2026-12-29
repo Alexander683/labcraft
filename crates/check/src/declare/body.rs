@@ -254,6 +254,9 @@ struct Walker<'p, 'w, 'a> {
     calls: HashMap<Name, Id>,
     /// The first segments of the `use` lines that found nothing, which have their diagnostic: what starts with one says nothing.
     missing: HashSet<Name>,
+    /// Value ids of the outputs of the statement being written and of enclosing structures, which cannot be read here.
+    writing: HashSet<Id>,
+    writing_stack: Vec<Id>,
 }
 
 /// What a call has wired so far.
@@ -588,6 +591,8 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             resolved: Resolved::new(scope.model.source_map.len()),
             calls: HashMap::new(),
             missing: HashSet::new(),
+            writing: HashSet::new(),
+            writing_stack: Vec::new(),
         }
     }
 
@@ -880,15 +885,29 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
 
     fn walk_statement(&mut self, statement: &'a Statement) {
         let saved = (self.statement.replace(statement), self.node.take());
+        let writing_mark = self.writing_stack.len();
         for target in targets_of(statement) {
-            if let Line::Next(id, name) = target {
-                self.judge_next(*id, *name);
+            match target {
+                Line::Next(id, name) => self.judge_next(*id, *name),
+                Line::Name(id, _) => {
+                    let value = match self.resolved.of(*id) {
+                        Meaning::Value(output) => output,
+                        _ => *id,
+                    };
+                    if self.writing.insert(value) {
+                        self.writing_stack.push(value);
+                    }
+                }
+                Line::Skip(_) => {}
             }
         }
         match &statement.kind {
             StatementKind::Binding { targets, value } => self.walk_rhs(targets.len(), value, statement.id),
             StatementKind::Call(call) => self.walk_call(call, None),
             StatementKind::Gather(_, value) | StatementKind::Until(value) => self.value_operand(value),
+        }
+        for value in self.writing_stack.drain(writing_mark..) {
+            self.writing.remove(&value);
         }
         (self.statement, self.node) = saved;
     }
@@ -1765,12 +1784,13 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
         self.say_with(Code::Lc2002, format!("unknown function `{text}`"), path.id, Vec::new(), fixes);
     }
 
-    /// Nearest-name fix for an unknown value (`LC2001`), scanning only values readable in the current scope.
+    /// Nearest-name fix for an unknown value (`LC2001`), scanning only values readable at this point.
     fn nearest_value_fix(&mut self, first: Name, rest: &[Name], span_id: Id) -> Vec<Fix> {
         let names = self.pass.names;
         let query = names.resolve(first);
-        let candidates = self.values.keys().map(|name| names.resolve(*name));
-        let Some(near) = nearest_name(query, candidates, self.values.len(), &mut self.pass.nearest_budget) else {
+        let writing = &self.writing;
+        let candidates = self.values.iter().filter(|(_, value)| !writing.contains(&value.id)).map(|(name, _)| names.resolve(*name));
+        let Some(near) = nearest_name(query, candidates, self.values.len(), self.pass.nearest_budget) else {
             return Vec::new();
         };
         let suggested = if rest.is_empty() {
@@ -1799,11 +1819,11 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
                 let near = match self.scope.file.imports.get(library_name).copied() {
                     Some(Target::Primitive) => PrimitiveLibrary::from_name(library_name).and_then(|primitive| {
                         let pool = self.context.primitives.names_in(primitive);
-                        nearest_name(query, pool.iter().copied(), pool.len(), &mut self.pass.nearest_budget)
+                        nearest_name(query, pool.iter().copied(), pool.len(), self.pass.nearest_budget)
                     }),
                     Some(Target::Library(target)) => self.context.declared.get(target).and_then(|declared| {
                         let candidates = declared.functions.keys().map(|name| names.resolve(*name));
-                        nearest_name(query, candidates, declared.functions.len(), &mut self.pass.nearest_budget)
+                        nearest_name(query, candidates, declared.functions.len(), self.pass.nearest_budget)
                     }),
                     _ => None,
                 };
@@ -1812,7 +1832,7 @@ impl<'p, 'w, 'a> Walker<'p, 'w, 'a> {
             None => self.context.declared.get(self.scope.library).and_then(|declared| {
                 let query = names.resolve(path.first);
                 let candidates = declared.functions.keys().map(|name| names.resolve(*name));
-                nearest_name(query, candidates, declared.functions.len(), &mut self.pass.nearest_budget).map(str::to_owned)
+                nearest_name(query, candidates, declared.functions.len(), self.pass.nearest_budget).map(str::to_owned)
             }),
         };
         suggested.map(|name| fix_for(name, span)).into_iter().collect()

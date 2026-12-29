@@ -1191,18 +1191,107 @@ fn lc2004_proposes_nearest_library_and_respects_ties_and_distance() {
 }
 
 #[test]
-fn hostile_file_with_thousands_of_unknown_names_in_large_library_stays_cheap() {
-    let mut files: Vec<(String, String)> =
-        (0..1_000).map(|i| (format!("func_{i:04}.lcf"), format!("fn func_{i:04}(x: i32) -> (r: i32) {{\n    r = x\n}}"))).collect();
-    let mut lines = String::from("fn caller(value_0000: i32) -> (out: i32) {\n");
+fn lc2001_excludes_outputs_of_current_node_and_enclosing_structures() {
+    // A node cannot feed itself with its own output (`gain2 = core.mul(gain, x)`).
+    let own_node = "use core\n\nfn t(x: f64) -> (y: f64) {\n    gain2 = core.mul(gain, x)\n    y = core.add(gain2, 1.0)\n}";
+    let found = diagnostics(&[("t.lcf", own_node)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose the node's own output: {found:?}");
+
+    // A function output bound by this line cannot feed itself either.
+    let own_output = "use core\n\nfn t(x: f64) -> (total: f64) {\n    total = core.add(totl, x)\n}";
+    let found = diagnostics(&[("t.lcf", own_output)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose the output being bound: {found:?}");
+
+    // Inside a structure (`for` and `match`), the enclosing structure's output cannot be read.
+    let enclosing_for = "use core\n\nfn t(xs: [f64]) -> (out: [f64]) {\n    total = for v in xs {\n        d = core.add(totl, v)\n        collect d\n    }\n    out = total\n}";
+    let found = diagnostics(&[("t.lcf", enclosing_for)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose enclosing for output: {found:?}");
+
+    let enclosing_match = "fn t(flag: bool) -> (out: f64) {\n    total = match flag {\n        true => yield totl\n        false => yield 0.0\n    }\n    out = total\n}";
+    let found = diagnostics(&[("t.lcf", enclosing_match)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert!(diagnostic.fixes.is_empty(), "must not propose enclosing match output: {found:?}");
+
+    // An input sharing the name of the output being bound, and a loop carry written via `next`, remain readable.
+    let same_name_io = "use core\n\nfn t(voltage: f64) -> (voltage: f64) {\n    voltage = core.add(voltge, 1.0)\n}";
+    let found = diagnostics(&[("t.lcf", same_name_io)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `voltage`?");
+
+    let loop_carry =
+        "use core\n\nfn t(xs: [f64]) -> (out: f64) {\n    out = for v in xs, carry total = 0.0 {\n        next total = core.add(totl, v)\n    }\n}";
+    let found = diagnostics(&[("t.lcf", loop_carry)]);
+    let [diagnostic] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!(diagnostic.code(), Code::Lc2001);
+    assert_eq!(diagnostic.fixes[0].title, "did you mean `total`?");
+}
+
+#[test]
+fn hostile_files_with_64_char_names_stay_within_work_budget() {
+    use crate::nearest::{MAX_BUDGET, MAX_NAME_LEN};
+
+    let pad = "a".repeat(MAX_NAME_LEN - 6);
+    assert_eq!(format!("c_{pad}0000").len(), MAX_NAME_LEN);
+
+    // 1. One function with 2,000 64-letter constants and 1,000 64-letter unknown values.
+    let mut body = String::from("fn caller() -> (out: i32) {\n");
     for i in 0..2_000 {
-        lines.push_str(&format!("    v_{i} = fnc_{i:04}(val_{i:04})\n"));
+        body.push_str(&format!("    c_{pad}{i:04} = {i}\n"));
     }
-    lines.push_str("    out = value_0000\n}");
-    files.push(("caller.lcf".to_owned(), lines));
-    let refs: Vec<(&str, &str)> = files.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let found = diagnostics(&refs);
+    for i in 0..1_000 {
+        body.push_str(&format!("    u_{i} = d_{pad}{i:04}\n"));
+    }
+    body.push_str(&format!("    out = c_{pad}0000\n}}"));
+    let mut names = Interner::new();
+    let mut checked = check(source("", &[("caller.lcf", &body)]), &Nothing, &mut names, &Limits::default());
+    checked.report.finish();
+    let found = checked.report.diagnostics();
     assert!(!found.is_empty());
-    assert!(found.iter().any(|diagnostic| !diagnostic.fixes.is_empty()), "early typos still get fixes");
-    assert!(found.iter().any(|diagnostic| diagnostic.fixes.is_empty()), "budget caps later lookups deterministically");
+    assert!(checked.nearest_work > 0, "early lookups should run");
+    assert!(checked.nearest_work <= MAX_BUDGET, "work {} exceeded MAX_BUDGET {}", checked.nearest_work, MAX_BUDGET);
+    assert!(found.iter().any(|diagnostic| !diagnostic.fixes.is_empty()), "early 64-letter typos still get fixes");
+    assert!(found.iter().any(|diagnostic| diagnostic.fixes.is_empty()), "budget caps later 64-letter lookups");
+
+    // 2. 400 sub-libraries and 3,000 unknown `use` lines with 64-letter names.
+    let mut uses_body = String::new();
+    for i in 0..3_000 {
+        uses_body.push_str(&format!("use m_{pad}{i:04}\n"));
+    }
+    uses_body.push_str("\nfn caller() -> () {}\n");
+    let mut root = source("", &[("caller.lcf", &uses_body)]);
+    for i in 0..400 {
+        let folder = format!("l_{pad}{i:04}");
+        root.sub_libraries.push(source(&folder, &[("f.lcf", "fn f() -> () {}")]));
+    }
+    let mut names = Interner::new();
+    let mut checked = check(root, &Nothing, &mut names, &Limits::default());
+    checked.report.finish();
+    let found = checked.report.diagnostics();
+    assert!(checked.nearest_work > 0, "early library lookups should run");
+    assert!(checked.nearest_work <= MAX_BUDGET, "work {} exceeded MAX_BUDGET {}", checked.nearest_work, MAX_BUDGET);
+    assert!(found.iter().any(|diagnostic| !diagnostic.fixes.is_empty()), "early 64-letter `use` typos still get fixes");
+    assert!(found.iter().any(|diagnostic| diagnostic.fixes.is_empty()), "budget caps later 64-letter `use` lookups");
+
+    // 3. Over `MAX_CANDIDATES` folders: skipped in O(1) without spending budget.
+    let mut many_uses = String::new();
+    for i in 0..5_000 {
+        many_uses.push_str(&format!("use m_{pad}{i:04}\n"));
+    }
+    many_uses.push_str("\nfn caller() -> () {}\n");
+    let mut big_root = source("", &[("caller.lcf", &many_uses)]);
+    for i in 0..5_000 {
+        let folder = format!("l_{pad}{i:04}");
+        big_root.sub_libraries.push(source(&folder, &[("f.lcf", "fn f() -> () {}")]));
+    }
+    let mut names = Interner::new();
+    let checked = check(big_root, &Nothing, &mut names, &Limits::default());
+    assert_eq!(checked.nearest_work, 0);
 }

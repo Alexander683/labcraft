@@ -11,13 +11,27 @@ pub(crate) const MAX_NAME_LEN: usize = 64;
 /// A candidate set larger than this is skipped in O(1) to keep results order-independent and cheap.
 pub(crate) const MAX_CANDIDATES: usize = 4_096;
 
-/// Deterministic total candidate checks allowed across one `check` run.
-pub(crate) const MAX_BUDGET: usize = 256_000;
+/// Deterministic total comparison work (`query_len * candidate_len`) allowed across one `check` run.
+pub(crate) const MAX_BUDGET: usize = 20_000_000;
+
+/// Character count of `text` when it is non-empty and at most `MAX_NAME_LEN`, or `None` otherwise.
+fn bounded_len(text: &str) -> Option<usize> {
+    if text.is_empty() || text.len() > MAX_NAME_LEN * 4 {
+        return None;
+    }
+    let len = if text.is_ascii() { text.len() } else { text.chars().count() };
+    (len <= MAX_NAME_LEN).then_some(len)
+}
 
 /// Deterministic work budget for nearest-name lookups during one check pass.
+///
+/// Work is charged as `query_len * candidate_len` for each comparison. When a lookup cannot be paid in full, no fix is
+/// proposed and the budget is exhausted so results stay independent of candidate iteration order and later lookups exit
+/// in O(1).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Budget {
     remaining: usize,
+    used: usize,
 }
 
 impl Default for Budget {
@@ -28,40 +42,65 @@ impl Default for Budget {
 
 impl Budget {
     pub(crate) const fn new() -> Self {
-        Budget { remaining: MAX_BUDGET }
+        Budget { remaining: MAX_BUDGET, used: 0 }
     }
 
-    fn allow(&mut self, count: usize) -> bool {
-        if count == 0 || count > MAX_CANDIDATES || count > self.remaining {
-            return false;
-        }
-        self.remaining -= count;
-        true
+    pub(crate) const fn can_search(&self, query: &str) -> bool {
+        self.remaining > 0 && !query.is_empty() && query.len() <= MAX_NAME_LEN * 4
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn used(&self) -> usize {
+        self.used
+    }
+
+    fn charge(&mut self, cost: usize) {
+        self.remaining = self.remaining.saturating_sub(cost);
+        self.used = self.used.saturating_add(cost);
     }
 }
 
-/// The single nearest candidate to `query` within one third of the longer name, or `None` if none is near enough or
-/// two distinct candidates tie for the fewest edits.
+/// The single nearest candidate to `query` within one third of the longer name, or `None` if none is near enough,
+/// two distinct candidates tie for the fewest edits, or the remaining budget cannot pay for the full lookup.
 pub(crate) fn nearest_name<'a, I>(query: &str, candidates: I, count: usize, budget: &mut Budget) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
 {
-    let q_len = query.chars().count();
-    if q_len == 0 || q_len > MAX_NAME_LEN || !budget.allow(count) {
+    if budget.remaining == 0 || count == 0 || count > MAX_CANDIDATES {
         return None;
     }
-    let mut best: Option<(usize, &'a str)> = None;
-    let mut tied = false;
-    for candidate in candidates {
+    let q_len = bounded_len(query)?;
+    let iter = candidates.into_iter();
+    let mut cost: usize = 0;
+    for candidate in iter.clone() {
         if candidate == query {
             continue;
         }
-        let c_len = candidate.chars().count();
-        if c_len == 0 || c_len > MAX_NAME_LEN {
+        let Some(c_len) = bounded_len(candidate) else {
+            continue;
+        };
+        let max_edits = q_len.max(c_len) / 3;
+        if max_edits == 0 || q_len.abs_diff(c_len) > max_edits {
             continue;
         }
-        let longest = q_len.max(c_len);
-        let max_edits = longest / 3;
+        cost = cost.saturating_add(q_len.saturating_mul(c_len));
+        if cost > budget.remaining {
+            budget.remaining = 0;
+            return None;
+        }
+    }
+    budget.charge(cost);
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut tied = false;
+    for candidate in iter {
+        if candidate == query {
+            continue;
+        }
+        let Some(c_len) = bounded_len(candidate) else {
+            continue;
+        };
+        let max_edits = q_len.max(c_len) / 3;
         if max_edits == 0 {
             continue;
         }
@@ -106,6 +145,7 @@ mod tests {
         let mut budget = Budget::new();
         let names = ["voltage", "current", "limit"];
         assert_eq!(nearest_name("voltge", names, names.len(), &mut budget), Some("voltage"));
+        assert_eq!(budget.used(), 6 * 7 + 6 * 7 + 6 * 5);
 
         let fns = ["query_f64", "query_i32", "open", "close"];
         assert_eq!(nearest_name("query_f46", fns, fns.len(), &mut budget), Some("query_f64"));
@@ -130,12 +170,20 @@ mod tests {
         let mut budget = Budget::new();
         let names = [long.as_str()];
         assert_eq!(nearest_name(&long, names, names.len(), &mut budget), None);
+        assert_eq!(budget.used(), 0);
 
-        let mut tiny = Budget { remaining: 2 };
+        // Cost of comparing "voltge" (6) with ["voltage" (7), "current" (7), "limit" (5)] is 114.
         let three = ["voltage", "current", "limit"];
-        assert_eq!(nearest_name("voltge", three, three.len(), &mut tiny), None);
+        let mut too_small = Budget { remaining: 113, used: 0 };
+        assert_eq!(nearest_name("voltge", three, three.len(), &mut too_small), None);
+        assert_eq!(too_small.used(), 0);
+
+        let mut exact = Budget { remaining: 114, used: 0 };
+        assert_eq!(nearest_name("voltge", three, three.len(), &mut exact), Some("voltage"));
+        assert_eq!(exact.used(), 114);
 
         let mut large_budget = Budget::new();
         assert_eq!(nearest_name("voltge", ["voltage"], MAX_CANDIDATES + 1, &mut large_budget), None);
+        assert_eq!(large_budget.used(), 0);
     }
 }

@@ -323,8 +323,8 @@ struct Pass<'a> {
     type_outputs: HashMap<TyId, Arc<[TyId]>>,
     /// The libraries, by index, whose manifest says something wrong of `atomic` (`DeclaredLibrary::atomic_refused`).
     atomic_refused: HashSet<usize>,
-    /// Deterministic work budget shared by `LC2001`–`LC2003` nearest-name suggestions.
-    nearest_budget: NearestBudget,
+    /// Deterministic work budget shared by `LC2001`–`LC2004` nearest-name suggestions.
+    nearest_budget: &'a mut NearestBudget,
 }
 
 /// What the declaration of one file needs of it, made once: a file can hold millions of `use` lines and of types.
@@ -345,6 +345,7 @@ pub(crate) fn declare(
     limits: &Limits,
     report: &mut Report,
     for_run: bool,
+    nearest_budget: &mut NearestBudget,
 ) -> Declared {
     // Each library has its own limit, so the table only keeps the ceiling that a stack is sized from.
     let mut table = TypeTable::new(MAX_NESTING);
@@ -382,7 +383,7 @@ pub(crate) fn declare(
         function_outputs: HashMap::new(),
         type_outputs: HashMap::new(),
         atomic_refused: HashSet::new(),
-        nearest_budget: NearestBudget::new(),
+        nearest_budget,
     };
     pass.gather();
     pass.find_cycles();
@@ -1578,7 +1579,7 @@ impl<'a> Pass<'a> {
                 let declared = self.index.get(scope.library);
                 let count = builtins.len().saturating_add(declared.map_or(0, HashMap::len));
                 let own = declared.into_iter().flat_map(|map| map.keys().map(|name| names.resolve(*name)));
-                nearest_name(query, builtins.iter().copied().chain(own), count, &mut self.nearest_budget).map(str::to_owned)
+                nearest_name(query, builtins.iter().copied().chain(own), count, self.nearest_budget).map(str::to_owned)
             }
             Some((last, head)) => {
                 let mut library_name = names.resolve(path.first).to_owned();
@@ -1594,7 +1595,7 @@ impl<'a> Pass<'a> {
                 };
                 let query = names.resolve(*last);
                 let candidates = declared.keys().map(|name| names.resolve(*name));
-                nearest_name(query, candidates, declared.len(), &mut self.nearest_budget).map(|near| format!("{library_name}.{near}"))
+                nearest_name(query, candidates, declared.len(), self.nearest_budget).map(|near| format!("{library_name}.{near}"))
             }
         };
         suggested.map(|name| fix_for(name, span)).into_iter().collect()

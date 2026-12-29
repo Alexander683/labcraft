@@ -176,14 +176,15 @@ impl Messages {
         self.said
     }
 
-    /// The tab shown in the project window: going to another one takes a refusal away, while a result (such as the end
-    /// of a run or `Save`) keeps its time.
+    /// The tab shown in the project window: going to another one takes a shown refusal away unless the tab that comes is
+    /// the window of the message itself (a detached tab docking back), while a result (such as the end of a run or
+    /// `Save`) keeps its time.
     pub fn follow_tab(&mut self, tab: Option<&Opened>) {
         if let Some(previous) = &self.tab {
             if previous.as_ref() == tab {
                 return;
             }
-            self.take_back(Kind::Refusal);
+            self.message.take_if(|message| message.kind == Kind::Refusal && message.shown && (tab.is_none() || message.window.as_ref() != tab));
         }
         self.tab = Some(tab.cloned());
     }
@@ -191,6 +192,11 @@ impl Messages {
     /// The message goes if it is of this kind.
     pub fn take_back(&mut self, kind: Kind) {
         self.message.take_if(|message| message.kind == kind);
+    }
+
+    /// A refusal that the user has seen goes.
+    pub fn take_back_refusal(&mut self) {
+        self.message.take_if(|message| message.kind == Kind::Refusal && message.shown);
     }
 
     /// What was said of a run goes: another one starts, or the user looks at it.
@@ -377,11 +383,22 @@ mod tests {
         let second = Opened::Function("broken".to_owned());
         messages.follow_tab(Some(&first));
         messages.say(Kind::Refusal, "`Problems` lists no problem of `check_voltage`");
-        assert!(said(&mut messages, 0.0).is_some());
-        messages.follow_tab(Some(&first));
-        assert!(said(&mut messages, 0.1).is_some(), "same tab keeps the refusal");
+        // Before a frame shows it, neither a command nor a tab change takes the refusal away.
+        messages.take_back_refusal();
         messages.follow_tab(Some(&second));
-        assert!(said(&mut messages, 0.2).is_none(), "another tab clears the refusal");
+        assert!(said(&mut messages, 0.0).is_some(), "unshown refusal stays until drawn");
+
+        messages.follow_tab(Some(&second));
+        assert!(said(&mut messages, 0.1).is_some(), "same tab keeps the refusal");
+        messages.follow_tab(Some(&first));
+        assert!(said(&mut messages, 0.2).is_none(), "another tab clears a shown refusal");
+
+        // A refusal of a detached tab stays when that same tab docks into the project window.
+        let ctx = egui::Context::default();
+        messages.say_in(Some(second.clone()), Kind::Refusal, "W starts a wire from a terminal");
+        messages.follow_time(&ctx, 0.5, |tab| tab == &second);
+        messages.follow_tab(Some(&second));
+        assert!(messages.message.is_some(), "docking the message's own tab keeps the refusal");
 
         messages.say(Kind::Run { failed: false }, "Run broken: Ended in 9 ms");
         assert!(said(&mut messages, 1.0).is_some());

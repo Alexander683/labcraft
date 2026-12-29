@@ -2619,7 +2619,7 @@ impl Ide {
             !(placing.answered && placing.done(view))
         });
         if worked {
-            self.messages.take_back(Kind::Refusal);
+            self.messages.take_back_refusal();
         }
         for (window, failure) in failures {
             self.messages.say_in(window, Kind::Refusal, failure);
@@ -5550,7 +5550,7 @@ impl Ide {
         let before = self.messages.said();
         self.run_command(command, host, view, outward);
         if self.messages.said() == before {
-            self.messages.take_back(Kind::Refusal);
+            self.messages.take_back_refusal();
         }
     }
 

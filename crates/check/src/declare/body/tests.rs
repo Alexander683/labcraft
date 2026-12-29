@@ -1294,4 +1294,20 @@ fn hostile_files_with_64_char_names_stay_within_work_budget() {
     let mut names = Interner::new();
     let checked = check(big_root, &Nothing, &mut names, &Limits::default());
     assert_eq!(checked.nearest_work, 0);
+
+    // 4. 2,000 60-letter constants vs. 2,000 5-letter unknown values: look cost bounds skipped candidates.
+    let pad60 = "a".repeat(60 - 6);
+    assert_eq!(format!("c_{pad60}0000").len(), 60);
+    let mut short_vs_long = String::from("fn caller() -> () {\n");
+    for i in 0..2_000 {
+        short_vs_long.push_str(&format!("    c_{pad60}{i:04} = {i}\n"));
+    }
+    for i in 0..2_000 {
+        short_vs_long.push_str(&format!("    sink(x{i:04})\n"));
+    }
+    short_vs_long.push('}');
+    let mut names = Interner::new();
+    let checked =
+        check(source("", &[("sink.lcf", "fn sink(v: i32) -> () {}"), ("caller.lcf", &short_vs_long)]), &Nothing, &mut names, &Limits::default());
+    assert_eq!(checked.nearest_work, MAX_BUDGET, "look cost must charge skipped 60-letter candidates and cap at MAX_BUDGET");
 }

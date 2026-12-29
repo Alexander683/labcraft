@@ -146,10 +146,10 @@ impl Press {
 /// Of these words, the one nearest to this text by the edit distance of their characters, the first on a tie; `None` when there is
 /// none. Only the first 64 characters count, so a long text costs no more than a short one.
 pub fn nearest_word(text: &str, words: &[&'static str]) -> Option<&'static str> {
-    let typed: Vec<char> = text.chars().take(64).collect();
+    let typed = text.char_indices().nth(64).map_or(text, |(end, _)| text.get(..end).unwrap_or(text));
     let mut best: Option<(&'static str, usize)> = None;
     for word in words {
-        let distance = edit_distance(&typed, word);
+        let distance = crate::edit_distance(typed, word);
         if best.is_none_or(|(_, least)| distance < least) {
             best = Some((word, distance));
         }
@@ -161,24 +161,6 @@ pub fn nearest_word(text: &str, words: &[&'static str]) -> Option<&'static str> 
 /// is an error (`LC5022`), not a warning, since it was meant to change what the program reads.
 pub fn judged_on(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| kind.argument(name).is_some_and(|argument| argument.judged && argument.takes != Takes::Value))
-}
-
-/// The edit distance between two texts, in characters.
-fn edit_distance(a: &[char], b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut current = Vec::with_capacity(b.len() + 1);
-        current.push(i + 1);
-        for (j, cb) in b.iter().enumerate() {
-            let substitute = previous.get(j).copied().unwrap_or(usize::MAX).saturating_add(usize::from(ca != cb));
-            let insert = current.get(j).copied().unwrap_or(usize::MAX).saturating_add(1);
-            let delete = previous.get(j + 1).copied().unwrap_or(usize::MAX).saturating_add(1);
-            current.push(substitute.min(insert).min(delete));
-        }
-        previous = current;
-    }
-    previous.last().copied().unwrap_or(0)
 }
 
 /// The role of a widget, as AccessKit names it, which the crate `panel` gives its node: set with the widgets of `numeric`,

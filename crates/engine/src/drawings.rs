@@ -297,23 +297,12 @@ fn unknown(name: &str, functions: &[Function], folder: &str) -> Diagnostic {
 
 /// The edits from one name to another, when they are near: at most a third of the longer one.
 fn near(a: &str, b: &str) -> Option<usize> {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    if a.len() > 200 || b.len() > 200 {
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    if a_len > 200 || b_len > 200 {
         return None;
     }
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.iter().enumerate() {
-        let mut row = vec![i + 1];
-        for (j, y) in b.iter().enumerate() {
-            let replace = previous.get(j).copied().unwrap_or(0) + usize::from(x != y);
-            let insert = row.get(j).copied().unwrap_or(0) + 1;
-            let delete = previous.get(j + 1).copied().unwrap_or(0) + 1;
-            row.push(replace.min(insert).min(delete));
-        }
-        previous = row;
-    }
-    let edits = previous.last().copied().unwrap_or(0);
-    (edits * 3 <= a.len().max(b.len())).then_some(edits)
+    let edits = labcraft_types::edit_distance(a, b);
+    (edits * 3 <= a_len.max(b_len)).then_some(edits)
 }
 
 /// The drawing of each function asked for, in the view state of an exported image (`docs/cli.md`, 7.1).

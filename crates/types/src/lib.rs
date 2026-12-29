@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod code;
+mod edit_distance;
 pub mod integer;
 mod limits;
 pub mod listing;
@@ -25,6 +26,7 @@ mod unit;
 mod wire_name;
 
 pub use code::{Code, Severity};
+pub use edit_distance::edit_distance;
 pub use limits::{Limits, MAX_FILE_SIZE, MAX_NESTING};
 pub use name::{Frozen, Interner, Name, normalize};
 pub use printed::error_text;

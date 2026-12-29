@@ -248,7 +248,11 @@ pub(crate) fn panel(pane: &Pane) -> Option<Text> {
         }
         Pane::Run => {
             "How the last run of the function ended, and what it gave. Choose here what it runs on: a simulated bench or the real \
-             instruments. `Console` has the lines that the program writes."
+             instruments."
+        }
+        Pane::Console => {
+            "The lines that the last run of the function wrote with `console.write_line`, as they come, each with its time. `Copy` in the \
+             menu of a right click copies a line."
         }
         _ => return None,
     };

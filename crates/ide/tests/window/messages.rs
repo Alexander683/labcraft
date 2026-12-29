@@ -608,3 +608,58 @@ fn a_text_kept_of_a_file_that_is_gone_has_no_line() {
     written(&mut harness);
     assert!(harness.query_by_label("Show the text").is_none());
 }
+
+/// #1302: a refusal goes as soon as another command of the window works or the user goes to another function,
+/// while a result message (such as the end of a run) keeps its time.
+#[test]
+fn a_refusal_goes_when_another_command_works_or_another_function_opens_while_run_stays() {
+    // 1. F8 on a function with no problem says so; opening one with a problem and pressing F8 leaves no message about the first.
+    let files = [
+        ("/p/main.lcf", "labcraft 1\n\nuse core\n\nfn main(x: f64) -> (y: f64) {\n    y = core.add(x, 1.0)\n}\n"),
+        ("/p/broken.lcf", "labcraft 1\n\nuse core\n\nfn broken(x: f64) -> (y: f64) {\n    a = core.add(x, ?)\n    y = a\n}\n"),
+    ];
+    let mut harness = harness(fake_with(&files));
+    steps(&mut harness, 4);
+    harness.key_press(Key::F8);
+    steps(&mut harness, 4);
+    let no_problem = "`Problems` lists no problem of `main`";
+    assert!(shown_in_bar(&harness, no_problem).is_some(), "refusal shown on `main`");
+    run_in_palette(&mut harness, "view.show_function {\"function\": \"broken\"}");
+    steps(&mut harness, 4);
+    assert!(shown_in_bar(&harness, no_problem).is_none(), "opening `broken` clears the refusal");
+    harness.key_press(Key::F8);
+    steps(&mut harness, 4);
+    assert!(shown_in_bar(&harness, no_problem).is_none(), "F8 on `broken` leaves no message about `main`");
+
+    // 2. A refusal on the same function clears when another command of the window works there.
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::F5);
+    steps(&mut harness, 4);
+    let no_run = "Abort: no run going";
+    assert!(shown_in_bar(&harness, no_run).is_some());
+    harness.key_press(Key::F8);
+    steps(&mut harness, 4);
+    assert!(shown_in_bar(&harness, no_run).is_none(), "working F8 clears the earlier refusal");
+
+    // 3. Ctrl+W with no tab open says so; opening a file clears it.
+    run_in_palette(&mut harness, "view.close_all {}");
+    steps(&mut harness, 4);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    steps(&mut harness, 4);
+    let no_tab = "There is no tab to close";
+    assert!(shown_in_bar(&harness, no_tab).is_some());
+    run_in_palette(&mut harness, "view.show_function {\"function\": \"main\"}");
+    steps(&mut harness, 4);
+    assert!(shown_in_bar(&harness, no_tab).is_none(), "opening a file clears `There is no tab to close`");
+
+    // 4. The message of the end of a run stays when the user goes to another function.
+    let (report, said) = ends_well();
+    let mut harness = bench_harness(false, "light");
+    run_in_palette(&mut harness, "view.toggle_area {\"area\": \"bottom\", \"on\": false}");
+    steps(&mut harness, 3);
+    run_ends(&mut harness, report);
+    assert!(shown_in_bar(&harness, said).is_some(), "run end shown while bottom area is folded");
+    run_in_palette(&mut harness, "view.show_function {\"function\": \"main\"}");
+    steps(&mut harness, 4);
+    assert_eq!(harness.state().host.snapshot().view.main.function.as_deref(), Some("main"));
+    assert!(shown_in_bar(&harness, said).is_some(), "run end message stays after switching function");
+}

@@ -43,6 +43,7 @@ diagnostics of the others.
 | `--max-file-size BYTES` | Default 4 MiB (scenario 4), for a file and for what `fmt` would write, at most 1 GiB: reading takes many times the size of a file, and running out of memory ends the process. A larger value is wrong usage. At the default, `fmt` and `check` of any file stay within the bounds of scenario 4; a function of 20,000 nodes, the most that a diagram draws, takes about 1.5 MiB with its `layout` |
 | `--max-nesting N` | Depth of nested structures, parentheses of units, types and array literals, with one counter (spec 14.1), default 256, at most 1,024 (scenario 4): a stack is sized from it. A larger value is wrong usage. The WASM hosts stop at 256, so a file nested deeper reads only here ([architecture](architecture.md), section 4) |
 | `--` | What follows is a path, even if it starts with `-` |
+| `--help` | Prints the usage above on stdout and exits 0, whether given on its own or after any command (and before `--`); nothing is read or written |
 
 The exit code describes the files, so a stdout that cannot be written does not change it.
 
@@ -1224,10 +1225,11 @@ labcraft-cli mcp setup [--dry-run] [--client NAME]...
 ```
 
 Writes the server `labcraft` in the configuration of the MCP clients found on the computer, changing nothing else in
-their files, as `Connect an AI agent` does in the IDE: which clients, which files, and what it says, are in
-[mcp.md](mcp.md), section 9. `--client` names one, and can be given several times; `--dry-run` writes nothing. Exit
-codes: 0; 1 when a client could not be set up; 2 for wrong usage (an unknown client or option), with the
-reason and the usage on stderr, nothing written.
+their files, as `Connect an AI agent` does in the IDE: which clients, which files, and what it says (including the
+previous program path on an update and the `.bak` copy kept when a file existed), are in [mcp.md](mcp.md), section 9.
+`--client` names one, and can be given several times; `--dry-run` writes nothing. Exit codes: 0; 1 when a client could
+not be set up; 2 for wrong usage (an unknown client or option), with the reason and the usage on stderr, nothing
+written.
 
 ## 11. Left for later
 

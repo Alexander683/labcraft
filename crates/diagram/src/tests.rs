@@ -2973,6 +2973,42 @@ fn a_mark_outlines_its_own_node_and_the_svg_has_no_unnamed_node() {
     assert_eq!(svg.matches("data-arm=\"0\"").count(), 2);
 }
 
+/// `docs/cli.md` 7.2: a carry with no `next` outlines its loop, not the frame of the function; of two loops of one name, each in an arm,
+/// the one at fault, also when its clauses are on lines of their own.
+#[test]
+fn a_carry_with_no_next_outlines_its_loop() {
+    let alone = "    k2, y = for x in xs, carry k = g {\n        s = core.mul(x, k)\n        last s\n    }\n";
+    let arms = "    y = match n {\n        0 => {\n            k2, z = for x in xs, carry k = g {\n                s = core.mul(x, k)\n                next k = s\n                last s\n            }\n            yield z\n        }\n        _ => {\n            k2, z = for x in xs, carry k = g {\n                s = core.mul(x, k)\n                last s\n            }\n            yield z\n        }\n    }\n";
+    let split = "    y = match n {\n        0 => {\n            k2, z = for x in xs, carry k = g {\n                s = core.mul(x, k)\n                next k = s\n                last s\n            }\n            yield z\n        }\n        _ => {\n            k2, z = for\n                x in xs,\n                carry k = g\n            {\n                s = core.mul(x, k)\n                last s\n            }\n            yield z\n        }\n    }\n";
+    // The line where the loop at fault starts.
+    for (body, line) in [(alone, 6), (arms, 16), (split, 16)] {
+        outlines_the_node_on("n: i32, xs: [f64], g: f64", body, "LC4003", line);
+    }
+}
+
+/// `docs/cli.md` 7.2: of two nodes of one name, each in an arm, a mistake inside the first outlines that one, also when a node of another
+/// name starts between its first line and the mistake.
+#[test]
+fn a_mistake_inside_a_structure_outlines_it_past_a_node_of_another_name() {
+    let body = "    y = match n {\n        0 => {\n            z = match m {\n                0 => {\n                    a = core.abs(x)\n                    yield a\n                }\n                _ => yield (x, x)\n            }\n            yield z\n        }\n        _ => {\n            z = core.abs(x)\n            yield z\n        }\n    }\n";
+    outlines_the_node_on("n: i32, m: i32, x: f64", body, "LC3006", 8);
+}
+
+/// That the only mark of a function of `body`, whose one mistake is `code`, is the outline of the node that starts on `line`; 5 lines
+/// come before the body.
+fn outlines_the_node_on(inputs: &str, body: &str, code: &str, line: u32) {
+    let main = format!("labcraft 1\n\nuse core\n\nfn main({inputs}) -> (y: f64) {{\n{body}}}\n");
+    let (checked, _) = checked(&[("main.lcf", &main)]);
+    let mut drawing = drawing_that_says(&[("main.lcf", &main)], &[code]);
+    crate::mark(&mut drawing, checked.report.diagnostics());
+    let its = drawing.placed.iter().find(|placed| placed.line == line).unwrap();
+    // 3 around its block (notation 4.2).
+    let around = (its.x - 300, its.y - 300, its.width + 600, its.height + 600);
+    let [mark] = &drawing.marks[..] else { panic!("{:?}", drawing.marks) };
+    let [Shape::Rect { x, y, width, height, .. }] = &mark.shapes[..] else { panic!("{mark:?}") };
+    assert_eq!((*x, *y, *width, *height), around, "{main}");
+}
+
 /// Whether the mark of the unit error of `node`, which adds a volt that it reads from `x` and the ampere `c`, is its two wires drawn
 /// again up to it, and nothing else (`docs/cli.md`, 7.2).
 fn marks_both_wires(outputs: &str, body: &str, node: &str) -> bool {

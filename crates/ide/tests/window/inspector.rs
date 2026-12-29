@@ -200,6 +200,65 @@ fn what_is_renamed_stays_selected_by_its_new_name() {
     }
 }
 
+/// A node whose name several arms of a `match` share is named by its line (`@N`); renaming it in the `Inspector` or on the
+/// canvas keeps that arm's node selected with its new name (ide.md 4, #1299).
+#[test]
+fn renaming_a_node_shared_across_arms_keeps_the_selection() {
+    const ARMS: &str = "\
+labcraft 1
+
+use core
+
+fn main(mode: i32, flag: bool) -> (out: i32) {
+    out = match mode {
+        0 => {
+            s = core.select(flag, 1, 2)
+            yield s
+        }
+        1 => {
+            s = core.select(flag, 3, 4)
+            yield s
+        }
+        _ => {
+            s = core.select(flag, 5, 6)
+            yield s
+        }
+    }
+}
+";
+    for on_canvas in [false, true] {
+        let mut harness = on(ARMS, Prefs::default());
+        // Show the second arm (`1`), where `s` sits on line 12 (`@12`).
+        let structure = {
+            let view = harness.state().host.session.borrow().view().clone();
+            let drawing = view.main.drawing.as_ref().unwrap();
+            drawing.placed[drawing.tabs[0].structure].key.clone()
+        };
+        harness.state().host.send("view.set_state", json!({ "function": "main", "state": { "arms": { structure: 1 } } })).take().unwrap().unwrap();
+        steps(&mut harness, 4);
+        select(&mut harness, json!({ "nodes": ["@12"] }));
+        if on_canvas {
+            harness.state_mut().ide.shown_canvas("main").unwrap().0.edit_name();
+            steps(&mut harness, 3);
+        } else {
+            let name = with_role(&harness, "Name", field_role("Name")).expect("the field Name").rect().center();
+            click_at(&mut harness, name, Modifiers::NONE);
+            harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        }
+        harness.event(egui::Event::Text("zed".to_owned()));
+        steps(&mut harness, 1);
+        harness.key_press(Key::Enter);
+        steps(&mut harness, 4);
+        checked_again(&mut harness);
+        steps(&mut harness, 3);
+        let case = format!("shared arm node, on the canvas: {on_canvas}");
+        assert!(text_of(&harness, path()).contains("zed = core.select(flag, 3, 4)"), "{case}");
+        assert_eq!(selection(&harness).nodes, ["@12"], "{case}");
+        let field = with_role(&harness, "Name", field_role("Name")).and_then(|node| node.accesskit_node().value());
+        assert_eq!(field.as_deref(), Some("zed"), "{case}");
+    }
+}
+
 /// A node that leaves the drawing is selected no more, so the `Inspector` shows the function (ide.md 4, #1271): deleted with the key, its
 /// insertion undone, or taken out of the file by another program. Of two nodes, the one that stays is shown.
 #[test]

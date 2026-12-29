@@ -132,8 +132,15 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     None => format!("{name}.{}", terminal.name),
                 }
             };
+            // The end of a range by its place (commands.md 9.2), when it is the hole to fill.
+            let the_end = terminal.ends_with_a_hole();
+            let to = if the_end && !to.is_empty() { format!("{to}.1") } else { to };
             let value = terminal.reads.first().map(|(_, read)| value_of(read).to_owned()).unwrap_or_default();
-            let holds = if terminal.reads.is_empty() { held(terminal) } else { Holds::Wire };
+            let holds = match terminal.reads.is_empty() {
+                true if the_end => Holds::Hole,
+                true => held(terminal),
+                false => Holds::Wire,
+            };
             // Where an outer value crosses the edge of a structure, the body of the notch inside: the frame of the structure can bind the
             // name that the notch shows for another value. The editor looks for the value of the notch from that body (`notch_near`).
             let shown_in = match &node.kind {
@@ -211,7 +218,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     && (terminal.place.is_some() || (node.per_value == Some(crate::graph::PerValue::Array) && node.inputs.len() > 1)),
                 meets,
                 bound,
-                literal: terminal.seldom().literal.clone().unwrap_or_default(),
+                literal: terminal.seldom().literal.clone().filter(|_| !the_end).unwrap_or_default(),
                 constant: at.constants.get(input).copied().flatten(),
                 in_box: terminal.constant.as_deref().and_then(|constant| crate::constant::in_box(constant, terminal.family, false)),
                 opening: opening(terminal, settled_family),
@@ -398,27 +405,29 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     }
                     // What a body gives its structure: `next x` of a carry, a `collect`, a `last` and a `yield` by the output they
                     // give, the `until` by the loop alone (commands.md 9.2). A `collect` or a `last` by its line when that output has
-                    // the name of another loop's or of another node.
+                    // the name of another loop's, of another node or of an output of the function.
                     (Edge::Register, true) if !owner_name.is_empty() => {
                         let carry = terminal.terminal.name.strip_prefix("next ").unwrap_or(&terminal.terminal.name);
                         (true, format!("{owner_name}.next.{carry}"))
                     }
                     (Edge::Until, true) if !owner_name.is_empty() => (true, format!("{owner_name}.until")),
-                    // A name that is also an output of the function names that output (commands.md 9.2), and a `next x` that
-                    // a structure binds is no value to name it by: the `yield` keeps its `arm`, the `collect` has no name.
+                    // A `next x` that a structure binds is no value to name it by: the `yield` keeps its `arm`, the `collect` has no
+                    // name.
                     (Edge::Yield, true) if is_plain(&terminal.terminal.name) && !terminal.terminal.name.contains(' ') => {
                         (true, terminal.terminal.name.clone())
                     }
-                    (Edge::Collect | Edge::Last, true)
-                        if is_plain(&terminal.terminal.name)
-                            && !terminal.terminal.name.contains(' ')
-                            && !outputs.contains(&terminal.terminal.name.as_str()) =>
-                    {
+                    (Edge::Collect | Edge::Last, true) if is_plain(&terminal.terminal.name) && !terminal.terminal.name.contains(' ') => {
                         // Its own loop, when its line bears that name, leaves it to the `collect`.
                         let output = terminal.terminal.name.as_str();
                         let own = of.owner.and_then(|owner| graph.nodes.get(owner)).is_some_and(|owner| owner.key == output);
-                        let alone = named.get(output).copied().unwrap_or_default() <= 1 + usize::from(own);
-                        (true, if alone || terminal.line == 0 { output.to_owned() } else { format!("@{}", terminal.line) })
+                        let of_the_function = outputs.contains(&output);
+                        let alone = !of_the_function && named.get(output).copied().unwrap_or_default() <= 1 + usize::from(own);
+                        let name = match (alone, terminal.line) {
+                            (false, 0) if of_the_function => String::new(),
+                            (true, _) | (_, 0) => output.to_owned(),
+                            (false, line) => format!("@{line}"),
+                        };
+                        (true, name)
                     }
                     _ => (right, String::new()),
                 };
@@ -1174,8 +1183,14 @@ pub fn passage_refusal(drawing: &Drawing, source: &Port, target: &Port, collects
 pub fn refusal_of(drawing: &Drawing, (ty, family): (Option<usize>, &str), target: &Port, collects: usize) -> Option<Refusal> {
     let text = |ty: Option<usize>| ty.and_then(|ty| drawing.types.get(ty)).cloned().unwrap_or_default();
     let found = text(ty);
+    // A `collect` or a `last` that gives an output of the function: its type is declared, that of the array for a `collect`.
+    let declared = given_output(drawing, target).and_then(|output| output.ty);
+    let (expected, collects) = match declared {
+        Some(_) => (declared, collects + usize::from(target.part.starts_with("collect "))),
+        None => (target.ty, collects),
+    };
     let arrayed = |inner: &str| format!("{}{inner}{}", "[".repeat(collects), "]".repeat(collects));
-    let wrong = match (ty, target.ty) {
+    let wrong = match (ty, expected) {
         _ if target.order => None,
         // In an array, a wire keeps its type (spec 6.2): an `[i32]` is no `[f64]`.
         (Some(_), Some(expected)) if collects > 0 => (arrayed(&found) != text(Some(expected))).then(|| text(Some(expected))),
@@ -1205,6 +1220,14 @@ pub fn refusal_of(drawing: &Drawing, (ty, family): (Option<usize>, &str), target
     let message =
         if found.is_empty() { format!("the value does not go to `{expected}`") } else { format!("`{found}` where `{expected}` is expected") };
     Some(Refusal { code: "wire.type_mismatch", message })
+}
+
+/// The output of the function that the `collect` or the `last` `target` gives: that of its name, when its loop is in the body of the
+/// function; in a frame inside, that name is another value.
+fn given_output<'d>(drawing: &'d Drawing, target: &Port) -> Option<&'d Port> {
+    let name = target.part.strip_prefix("collect ").or_else(|| target.part.strip_prefix("last "))?;
+    drawing.placed.get(target.placed?).filter(|structure| structure.body == 0)?;
+    drawing.ports.iter().find(|port| port.frame && port.input && port.placed.is_none() && port.name.strip_prefix("output ") == Some(name))
 }
 
 /// What the input holds, for the refusal of a drop that would replace it without the modifier (notation 2.4).

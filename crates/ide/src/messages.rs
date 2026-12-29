@@ -113,6 +113,8 @@ pub(crate) struct Messages {
     step: Option<u64>,
     /// The newest step seen: one done again is no newer.
     newest: Option<u64>,
+    /// The tab shown in the project window, once observed.
+    tab: Option<Option<Opened>>,
     lasting: BTreeMap<Lasting, Notice>,
 }
 
@@ -167,6 +169,23 @@ impl Messages {
         }
         self.step = step;
         self.newest = self.newest.max(step);
+    }
+
+    /// How many messages have been said so far.
+    pub fn said(&self) -> u64 {
+        self.said
+    }
+
+    /// The tab shown in the project window: going to another one takes a refusal away, while a result (such as the end
+    /// of a run or `Save`) keeps its time.
+    pub fn follow_tab(&mut self, tab: Option<&Opened>) {
+        if let Some(previous) = &self.tab {
+            if previous.as_ref() == tab {
+                return;
+            }
+            self.take_back(Kind::Refusal);
+        }
+        self.tab = Some(tab.cloned());
     }
 
     /// The message goes if it is of this kind.
@@ -349,6 +368,30 @@ mod tests {
         messages.say(Kind::Refusal, "no");
         messages.take_back_run();
         assert!(said(&mut messages, 3_611.0).is_some(), "only that of a run");
+    }
+
+    #[test]
+    fn going_to_another_tab_clears_a_refusal_and_keeps_a_result() {
+        let mut messages = Messages::default();
+        let first = Opened::Function("check_voltage".to_owned());
+        let second = Opened::Function("broken".to_owned());
+        messages.follow_tab(Some(&first));
+        messages.say(Kind::Refusal, "`Problems` lists no problem of `check_voltage`");
+        assert!(said(&mut messages, 0.0).is_some());
+        messages.follow_tab(Some(&first));
+        assert!(said(&mut messages, 0.1).is_some(), "same tab keeps the refusal");
+        messages.follow_tab(Some(&second));
+        assert!(said(&mut messages, 0.2).is_none(), "another tab clears the refusal");
+
+        messages.say(Kind::Run { failed: false }, "Run broken: Ended in 9 ms");
+        assert!(said(&mut messages, 1.0).is_some());
+        messages.follow_tab(Some(&first));
+        assert!(said(&mut messages, 1.1).is_some(), "a run result keeps its time");
+
+        messages.say(Kind::Save, "Already written: every change is, as you make it");
+        assert!(said(&mut messages, 2.0).is_some());
+        messages.follow_tab(Some(&second));
+        assert!(said(&mut messages, 2.1).is_some(), "a save result keeps its time");
     }
 
     #[test]

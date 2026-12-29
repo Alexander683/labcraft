@@ -269,6 +269,8 @@ palette, the status bar, the hovers and the panels. The menus and the context me
   just undone and its author (`Undone: Delete nodes · user`); the gestures that act on what is under the
   pointer (the hints, above); the last step of the history that is not undone and its author, none when nothing is left to undo. A message stays 8 seconds, and as long as the
   pointer is over it. A new one takes its place, and so does the next gesture done or undone: what was refused is past.
+  A refusal also goes as soon as the user runs another command of the window that works, or goes to another function; a
+  message that says a result, such as the end of a run or a file written, keeps its time.
   With detached windows (section 9), a message shows only in the window where the gesture was made, or in that of the
   project once that window is closed or minimized; the last step shows in each. What LabCraft does outside the project (open
   another one, or a file of the computer) and cannot do is said in the window of the project.

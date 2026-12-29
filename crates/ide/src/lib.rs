@@ -1673,6 +1673,7 @@ impl Ide {
         }
         self.follow_focus(ui.ctx());
         self.messages.follow_input(ui.ctx(), None);
+        self.messages.follow_tab(view.main.tab().as_ref());
         if let Some(host) = host {
             self.take_replies(host, &view);
             self.follow_type_views(host, &view, ui.ctx());
@@ -2358,11 +2359,13 @@ impl Ide {
         }
         // Each with the tab whose window says it: that of the gesture, or that of the function.
         let mut failures: Vec<(Option<Opened>, String)> = Vec::new();
+        let mut worked = false;
         let (mut undone, mut redone) = (None, None);
         let mut exported = None;
         self.pending.retain(|(id, reply)| match reply.take() {
             None => true,
             Some(Ok(result)) => {
+                worked = true;
                 let number = result.get("step").and_then(Value::as_u64);
                 match id.as_str() {
                     "history.undo" => (undone, redone) = (number.zip(step_named(&result)).map(|step| (reply.window(), step)), None),
@@ -2566,6 +2569,7 @@ impl Ide {
         self.selecting.retain(|(selection, function, reply)| match reply.take() {
             None => true,
             Some(Ok(_)) => {
+                worked = true;
                 *selected_in = Some(view.generation);
                 false
             }
@@ -2583,6 +2587,7 @@ impl Ide {
         self.search_selecting.retain(|(function, part, reply)| match reply.take() {
             None => true,
             Some(Ok(_)) => {
+                worked = true;
                 *selected_in = Some(view.generation);
                 false
             }
@@ -2600,7 +2605,10 @@ impl Ide {
             if !placing.answered {
                 match placing.reply.take() {
                     None => {}
-                    Some(Ok(_)) => placing.answered = true,
+                    Some(Ok(_)) => {
+                        worked = true;
+                        placing.answered = true;
+                    }
                     // A request refused is over: the dock follows the session again.
                     Some(Err(error)) => {
                         failures.push((placing.reply.window(), format!("{}: {}", placing.id, error.message)));
@@ -2610,6 +2618,9 @@ impl Ide {
             }
             !(placing.answered && placing.done(view))
         });
+        if worked {
+            self.messages.take_back(Kind::Refusal);
+        }
         for (window, failure) in failures {
             self.messages.say_in(window, Kind::Refusal, failure);
         }
@@ -5536,6 +5547,14 @@ impl Ide {
     /// Runs a command of a menu, a key, the palette, a button: an action of the window here, a command of the session
     /// through the host. What takes the function shown takes that of the window that has focus.
     fn run(&mut self, command: CommandRef, host: Option<&dyn Host>, view: &Published, outward: &mut Vec<Outward>) {
+        let before = self.messages.said();
+        self.run_command(command, host, view, outward);
+        if self.messages.said() == before {
+            self.messages.take_back(Kind::Refusal);
+        }
+    }
+
+    fn run_command(&mut self, command: CommandRef, host: Option<&dyn Host>, view: &Published, outward: &mut Vec<Outward>) {
         let CommandRef { id, params } = command;
         let mut params = match params {
             Value::Object(map) => map,

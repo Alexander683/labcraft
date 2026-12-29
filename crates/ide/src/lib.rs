@@ -629,11 +629,14 @@ pub struct Ide {
     /// The editing commands sent, by function, and the call to remember among the recent insertions once it is done.
     edits: Vec<(String, Reply, Option<String>)>,
     /// The command of a field in place, by function: its answer closes the field, or leaves it open with the refusal
-    /// (notation 2.6). With what it renames ([`renames`]).
-    field_edits: Vec<(String, Reply, Option<String>)>,
-    /// The renames of the `Inspector`, by function, and the value or the terminal that each renames ([`renames`]): what is
-    /// selected by that name stays selected by its new one.
-    inspector_renames: Vec<(String, Reply, String)>,
+    /// (notation 2.6). With what it renames ([`renames`]), and the line-named node selected when sent.
+    field_edits: Vec<(String, Reply, Option<String>, Option<LineNode>)>,
+    /// The renames of the `Inspector`, by function, the value or terminal that each renames ([`renames`]), and the
+    /// line-named node selected when sent: what is selected stays selected after the rename.
+    inspector_renames: Vec<(String, Reply, String, Option<LineNode>)>,
+    /// Line-named nodes (`@N`) whose key changed on a rename, waiting for the redrawn diagram to re-select the same
+    /// node once `keep_lines` drops the old `@N`.
+    reselect_renamed: Vec<PendingReselect>,
     /// A `string.format` inserted, by function and name: its template field opens once the drawing holds it.
     templates: Vec<(String, String)>,
     /// A `core.with_unit` or a `core.unitless` inserted, by function and name: the list of the units opens below it once
@@ -883,6 +886,7 @@ impl Ide {
             edits: Vec::new(),
             field_edits: Vec::new(),
             inspector_renames: Vec::new(),
+            reselect_renamed: Vec::new(),
             copying: Vec::new(),
             pasting: Vec::new(),
             paste_asked: None,
@@ -2421,10 +2425,23 @@ impl Ide {
                 false
             }
         });
-        self.inspector_renames.retain(|(function, reply, from)| match reply.take() {
+        let mut reselect = Vec::new();
+        self.inspector_renames.retain(|(function, reply, from, line_node)| match reply.take() {
             None => true,
             Some(Ok(result)) => {
-                relabelled.push((function.clone(), renamed_by(&result, Some(from))));
+                let renamed = renamed_by(&result, Some(from));
+                if let Some(line_node) = line_node
+                    && let Some((_, to)) = renamed.iter().find(|(old, _)| old == from)
+                    && to != from
+                {
+                    reselect.push(PendingReselect {
+                        function: function.clone(),
+                        old_name: line_node.name.clone(),
+                        old_key: line_node.key.clone(),
+                        new_key: renamed_key(&line_node.key, to),
+                    });
+                }
+                relabelled.push((function.clone(), renamed));
                 false
             }
             Some(Err(error)) => {
@@ -2461,12 +2478,24 @@ impl Ide {
         // A field in place: closed when its command is done, open with the message when it refuses (notation 2.6).
         let drawn = &mut self.drawn;
         let mut refused = false;
-        self.field_edits.retain(|(function, reply, from)| match reply.take() {
+        self.field_edits.retain(|(function, reply, from, line_node)| match reply.take() {
             None => true,
             Some(answer) => {
                 refused |= answer.is_err();
                 if let Ok(result) = &answer {
-                    relabelled.push((function.clone(), renamed_by(result, from.as_ref())));
+                    let renamed = renamed_by(result, from.as_ref());
+                    if let (Some(from), Some(line_node)) = (from.as_ref(), line_node.as_ref())
+                        && let Some((_, to)) = renamed.iter().find(|(old, _)| old == from)
+                        && to != from
+                    {
+                        reselect.push(PendingReselect {
+                            function: function.clone(),
+                            old_name: line_node.name.clone(),
+                            old_key: line_node.key.clone(),
+                            new_key: renamed_key(&line_node.key, to),
+                        });
+                    }
+                    relabelled.push((function.clone(), renamed));
                 }
                 match (drawn.get_mut(function), answer) {
                     (Some(drawn), Ok(_)) => drawn.canvas.close_field(),
@@ -2562,6 +2591,34 @@ impl Ide {
             let stays = |wire: &str| !wire.contains('@') && !renamed.iter().any(|(from, _)| wire_names(wire, from));
             let wires = selection.wires.iter().filter(|wire| stays(&wire.wire)).cloned().collect();
             let asked = Selection { nodes: now(&selection.nodes), wires, terminals: now(&selection.terminals) };
+            self.ask_select(host, &function, asked);
+        }
+        self.reselect_renamed.extend(reselect);
+        let mut to_reselect = Vec::new();
+        let inspected = &mut self.inspected;
+        self.reselect_renamed.retain(|pending| {
+            let Some(window) = view.window_of(&pending.function) else { return false };
+            let selection = &window.selection;
+            let untouched = selection.is_empty()
+                || (selection.function == pending.function
+                    && selection.nodes == [pending.old_name.as_str()]
+                    && selection.wires.is_empty()
+                    && selection.terminals.is_empty());
+            if !untouched {
+                return false;
+            }
+            let Some(drawing) = window.drawing.as_deref() else { return true };
+            if let Some(placed) = drawing.placed.iter().find(|placed| placed.key == pending.new_key && !placed.name.is_empty()) {
+                if let Some(inspected) = inspected.get_mut(&pending.function) {
+                    inspected.follow(&[(pending.old_name.clone(), placed.name.clone())]);
+                }
+                to_reselect.push((pending.function.clone(), Selection { nodes: vec![placed.name.clone()], ..Selection::default() }));
+                return false;
+            }
+            // Wait only while the drawing still shows the pre-rename node.
+            drawing.placed.iter().any(|placed| placed.key == pending.old_key)
+        });
+        for (function, asked) in to_reselect {
             self.ask_select(host, &function, asked);
         }
         let mut again = Vec::new();
@@ -5032,6 +5089,7 @@ impl Ide {
         self.edits.iter().any(|(of, ..)| of == function)
             || self.field_edits.iter().any(|(of, ..)| of == function)
             || self.inspector_renames.iter().any(|(of, ..)| of == function)
+            || self.reselect_renamed.iter().any(|pending| pending.function == function)
             || self.selecting.iter().any(|(_, of, _)| of == function)
             || self.selected_in == Some(view.generation)
     }
@@ -6239,7 +6297,10 @@ impl Ide {
                 self.opening.asks(&id, &params, view);
                 let reply = host.send(&id, Value::Object(params)).asked_in(self.messages.here.clone());
                 match (edited, renames) {
-                    (Some(function), Some(from)) => self.inspector_renames.push((function, reply, from)),
+                    (Some(function), Some(from)) => {
+                        let line_node = line_node_for_rename(view, &function, &from);
+                        self.inspector_renames.push((function, reply, from, line_node));
+                    }
                     (Some(function), None) => self.edits.push((function, reply, None)),
                     (None, _) => self.pending.push((id, reply)),
                 }
@@ -6597,6 +6658,45 @@ fn renamed_by(result: &Value, from: Option<&String>) -> Vec<(String, String)> {
     let to = ["value", "node", "terminal"].iter().find_map(|key| names?.get(key)?.as_str());
     let own = from.zip(to).map(|(from, to)| (from.clone(), to.to_owned()));
     renamed_nodes(result).into_iter().chain(own).collect()
+}
+
+/// A selected line-named node (`@N`) captured before a rename, with its stable drawing key.
+struct LineNode {
+    name: String,
+    key: String,
+}
+
+/// A renamed line-named node waiting for the redrawn diagram so it can be re-selected by its updated key.
+struct PendingReselect {
+    function: String,
+    old_name: String,
+    old_key: String,
+    new_key: String,
+}
+
+/// The line-named node (`@N`) selected in `function` whose designation is `from`, with its stable key in the drawing before
+/// the rename. When several arms share a value name, the node is selected as `@N` and its key ends in `/{from}`; `keep_lines`
+/// drops `@N` once the key changes to `/{to}`, so the rename restores the selection from the new key.
+fn line_node_for_rename(view: &Published, function: &str, from: &str) -> Option<LineNode> {
+    let window = view.window_of(function)?;
+    if window.selection.function != function || !window.selection.wires.is_empty() || !window.selection.terminals.is_empty() {
+        return None;
+    }
+    let [node] = window.selection.nodes.as_slice() else { return None };
+    if !node.starts_with('@') {
+        return None;
+    }
+    let placed = window.drawing.as_deref()?.placed.iter().find(|placed| placed.name == *node)?;
+    let last = placed.key.rsplit('/').next().unwrap_or(&placed.key);
+    (last == from).then(|| LineNode { name: node.clone(), key: placed.key.clone() })
+}
+
+/// The stable key of a node whose final designation segment was renamed to `to`.
+fn renamed_key(old_key: &str, to: &str) -> String {
+    match old_key.rsplit_once('/') {
+        Some((prefix, _)) => format!("{prefix}/{to}"),
+        None => to.to_owned(),
+    }
 }
 
 /// Whether the name of a wire (`raw -> out.volts`) holds `name`, that of a value or of a terminal (`input gain`).
@@ -8348,8 +8448,9 @@ impl Content<'_> {
                     Some(file) => {
                         let (id, params) = field_command(&file, kind, &text, self.ide.settings.accept_mismatch);
                         let renames = renames(id, |key| params.get(key));
+                        let line_node = renames.as_deref().and_then(|from| line_node_for_rename(view, function, from));
                         let reply = self.host.send(id, params);
-                        self.ide.field_edits.push((function.to_owned(), reply, renames));
+                        self.ide.field_edits.push((function.to_owned(), reply, renames, line_node));
                     }
                     // Nothing sent: the field must not wait for an answer.
                     None => drawn_canvas_refused(self.ide, function),

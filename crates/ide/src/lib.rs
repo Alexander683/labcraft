@@ -3407,7 +3407,9 @@ impl Ide {
                 // On the tabs of the window of the project (ide.md 3).
                 "view.close_others" | "view.close_to_the_right" => item_state(view.main.tab().is_some(), None),
                 "view.close_all" => item_state(!view.opened.is_empty() || self.workspace.layout().contains(&Pane::Start), None),
-                keys::FIT | keys::ZOOM_ACTUAL | "view.open_trace" | keys::OPEN_TRACE => item_state(shown.is_some(), None),
+                keys::FIT | keys::ZOOM_ACTUAL | "view.open_trace" | keys::OPEN_TRACE | keys::NEXT_PROBLEM | keys::PREVIOUS_PROBLEM => {
+                    item_state(shown.is_some(), None)
+                }
                 keys::SELECT_ALL
                 | keys::SELECT_UPSTREAM
                 | keys::SELECT_DOWNSTREAM
@@ -4121,15 +4123,27 @@ impl Ide {
             }
             panels::Asked::ShowUse { found, keep } => self.show_use(&found, keep, host, view, outward),
             // A place of a file: in its view Text, when its tab shows one.
-            panels::Asked::ShowAt { function, file, line, column } => {
-                // Only in a view Text shown: a place kept for later would move the cursor unasked.
+            panels::Asked::ShowAt { function, file, line, column, node } => {
                 let tab = tab_of(view, &function);
-                if (tab.view == ViewKind::Text || tab.split == Some(ViewKind::Text))
+                let shows = |kind: ViewKind| tab.view == kind || tab.split == Some(kind);
+                // Only in a view Text shown: a place kept for later would move the cursor unasked.
+                if shows(ViewKind::Text)
                     && let Some(editing) = self.texts.get_mut(&file)
                 {
                     editing.reveal = Some(editing.place_of(line, column));
                 }
-                self.panel_asked(panels::Asked::Show { function, preview: false }, host, view, outward);
+                self.panel_asked(panels::Asked::Show { function: function.clone(), preview: false }, host, view, outward);
+                let Some(node) = node else { return };
+                if !shows(ViewKind::Diagram) && !shows(ViewKind::Text) {
+                    let params = json!({ "function": function, "view": ViewKind::Diagram.as_str() });
+                    self.run(CommandRef::with_params("view.set_view", params), host, view, outward);
+                }
+                self.search.comes_to(&function, node, line, self.now);
+            }
+            panels::Asked::Select(function, selection) => {
+                if let Some(host) = host {
+                    self.ask_select(host, &function, selection);
+                }
             }
             panels::Asked::ShowFile { file, preview } => {
                 let tab = Opened::Type(file);
@@ -5078,6 +5092,23 @@ impl Ide {
         marks
     }
 
+    /// F8 and Shift+F8 (notation 2.6): the next problem of the function shown, or the one before it when `back`, whose function then takes
+    /// the keyboard, on the node that it names.
+    fn step_problem(&mut self, back: bool, host: Option<&dyn Host>, view: &Published, outward: &mut Vec<Outward>) {
+        let shown = self.target(view);
+        let Some(function) = shown.function.clone() else {
+            self.say("Open a function first");
+            return;
+        };
+        let file = file_of(view, &function).unwrap_or_default();
+        let Some(asked) = self.problems.step(view, shown, &unparsed(&self.texts), &file, back) else {
+            self.say(format!("`Problems` lists no problem of `{function}`"));
+            return;
+        };
+        self.keys_to = Some((Opened::Function(function), self.keyboard.clone()));
+        self.panel_asked(asked, host, view, outward);
+    }
+
     /// What `Find every use` looks for with no name given, or why nothing: the element selected on the panel that has the keyboard;
     /// the call selected on the canvas, or the name at the cursor of the view `Text`, whichever had the keyboard last; else the
     /// function or the type of the tab.
@@ -5806,6 +5837,8 @@ impl Ide {
                     None => self.say("Find: it looks in a diagram or in a text: show the view Text, or the diagram of a function"),
                 }
             }
+            keys::NEXT_PROBLEM => self.step_problem(false, host, view, outward),
+            keys::PREVIOUS_PROBLEM => self.step_problem(true, host, view, outward),
             keys::BACK => self.jump(Way::Back, host, view),
             keys::FORWARD => self.jump(Way::Forward, host, view),
             // Shift+Alt+F in the view Text (decision of the owner, 2026-11-21): `file.format` of its file, once the text
@@ -6346,6 +6379,11 @@ fn drawn_in<'a>(view: &'a Published, function: Option<&str>) -> Option<&'a str> 
 /// The file of a function, as the session lists it.
 fn file_of(view: &Published, function: &str) -> Option<String> {
     view.functions.iter().find(|listed| listed.function == function).map(|listed| listed.file.clone())
+}
+
+/// The texts typed in a view `Text` that do not parse, which `Problems` lists.
+fn unparsed(texts: &HashMap<String, text::Editing>) -> Vec<problems::Unparsed<'_>> {
+    texts.values().filter_map(|editing| editing.unparsed().map(|(message, line)| problems::Unparsed { file: &editing.file, message, line })).collect()
 }
 
 /// The file of a `commands.batch` whose commands all edit the panel of one file (`panel.*`), as the view `Panel` and its
@@ -7213,12 +7251,7 @@ impl Content<'_> {
                 None
             }
             Pane::Problems => {
-                let unparsed: Vec<problems::Unparsed<'_>> = self
-                    .ide
-                    .texts
-                    .values()
-                    .filter_map(|editing| editing.unparsed().map(|(message, line)| problems::Unparsed { file: &editing.file, message, line }))
-                    .collect();
+                let unparsed = unparsed(&self.ide.texts);
                 let help = keys::key_of(&self.ide.keymap, &CommandRef::new(keys::HELP));
                 self.ide.problems.show(ui, view, focused, &self.ide.lasting, &unparsed, help.as_deref())
             }
@@ -7658,7 +7691,7 @@ impl Content<'_> {
             }
             drawn.split_seen = Some(placed);
         }
-        match tab {
+        let at = match tab {
             Tab { view: first, split: Some(second), .. } => {
                 let shown = self.ide.divider_shown(function, tab);
                 let rect = ui.available_rect_before_wrap();
@@ -7701,7 +7734,26 @@ impl Content<'_> {
                 at
             }
             Tab { view: kind, split: None, .. } => self.one_view(ui, function, kind, (file.as_deref(), None), theme),
+        };
+        let shows = |kind: ViewKind| tab.view == kind || tab.split == Some(kind);
+        if shows(ViewKind::Diagram) {
+            return at;
         }
+        if shows(ViewKind::Text) {
+            // The node that a problem names is selected beside its place in the text (ide.md 4).
+            self.land(function);
+            return at;
+        }
+        // The tab goes to its diagram for that node, which then takes the keyboard.
+        if self.ide.search.awaits_node(function) { KeysAt::Later } else { at }
+    }
+
+    /// Selects what comes to the canvas of `function`, a use of the list of `Search` or the node that a problem names.
+    fn land(&mut self, function: &str) {
+        let Some(window) = self.view.window_of(function) else { return };
+        let Some(drawn) = self.ide.drawn.get_mut(function).filter(|drawn| drawn.canvas.drawing().is_some()) else { return };
+        let shown = canvas_shown(window, &self.ide.settings);
+        self.asked.extend(self.ide.search.land(function, &mut drawn.canvas, &shown, window.drawn));
     }
 
     /// A view of a tab, and what takes the keyboard in it. `diagram`: where the diagram is, in a split that shows it.
@@ -7749,6 +7801,8 @@ impl Content<'_> {
             ui.centered_and_justified(|ui| ui.label(RichText::new(text).weak()));
             return KeysAt::awaited(coming);
         }
+        self.land(function);
+        let Some(drawn) = self.ide.drawn.get_mut(function) else { return KeysAt::Nowhere };
         let mut shown = window.map(|window| canvas_shown(window, &self.ide.settings)).unwrap_or_default();
         // It no longer draws: its last drawing stays, dimmed and read only, under a band (ide.md 3).
         let kept = window.is_some_and(|window| window.kept);
@@ -7764,8 +7818,6 @@ impl Content<'_> {
         {
             drawn.canvas.reveal_selection();
         }
-        // A use of the list of `Search`, once the session selected it.
-        self.asked.extend(self.ide.search.land(function, &mut drawn.canvas, &shown));
         // Either way the drawing is not the file: no gesture edits it.
         let read_only = locked || kept || shipped;
         // No gesture edits it, so the status bar names none.

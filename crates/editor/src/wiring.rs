@@ -158,6 +158,79 @@ fn reader_entry(drawing: &Drawing, reader: &Port) -> Option<String> {
     Some(wire_end(reader))
 }
 
+/// The wires drawn as they stay once a new one ends at `reader`: the body of each, and its name in a `wire` entry of `layout` (spec 11). The
+/// one that ends there now goes. At an output of the function, the node that gave it takes another name (notation 2.4), so those that end at
+/// that node have no name of the output any more.
+fn other_entries<'d>(drawing: &'d Drawing, reader: &'d Port) -> impl Iterator<Item = (usize, &'d str)> {
+    let output = reader.name.strip_prefix("output ");
+    let gives = move |body: usize| body == 0 || owner_of(drawing, body).is_some_and(|node| node.body == 0 && Some(node.name.as_str()) == output);
+    let renamed = move |body: usize, entry: &str| {
+        let end = entry.split_once(" -> ").and_then(|(_, end)| end.split('.').next());
+        output.is_some() && end == output && gives(body)
+    };
+    drawing.groups.iter().enumerate().filter_map(|(index, group)| Some((index, group.wire.as_ref()?))).flat_map(move |(index, wire)| {
+        let replaced = replaced_entry(drawing, (index, wire), reader);
+        let others = wire.entries.iter().enumerate().filter(move |(rank, _)| Some(*rank) != replaced);
+        others.filter_map(move |(_, entry)| entry.as_deref().filter(|entry| !renamed(wire.body, entry)).map(|entry| (wire.body, entry)))
+    })
+}
+
+/// The entry of `wire`, the group `index`, that ends at `reader`: by where it ends, or by its name where the arms are in tabs, whose
+/// terminals stand on the edge of the structure and not where the wire of each arm ends.
+fn replaced_entry(drawing: &Drawing, (index, wire): (usize, &labcraft_diagram::WireOf), reader: &Port) -> Option<usize> {
+    if wire.body == reader.body
+        && let Some(rank) = wire.readers.iter().position(|(_, path)| path.last() == Some(&(reader.x, reader.y)))
+    {
+        return Some(rank);
+    }
+    let own = Some(format!("{} -> {}", reader.value, reader_entry(drawing, reader)?));
+    (reader.group == Some(index)).then(|| wire.entries.iter().position(|entry| *entry == own)).flatten()
+}
+
+/// Whether the wire `crossing` of `value` enters `structure` by a second name of the value too (`n = g`, both read inside), once a new one ends
+/// at `reader`: each has its notch, which shows `value`, and the wires that leave that notch inside carry the second name.
+fn enters_by_another_name(drawing: &Drawing, crossing: &str, (value, structure): (&str, &str), reader: &Port) -> bool {
+    let wire_of = |group: Option<usize>| group.and_then(|index| Some((index, drawing.groups.get(index)?.wire.as_ref()?)));
+    drawing.ports.iter().filter(|port| port.notch).any(|notch| {
+        let of_structure = notch.placed.and_then(|placed| drawing.placed.get(placed)).is_some_and(|node| node.name == structure);
+        let crosses = || wire_of(notch.group).is_some_and(|(_, wire)| wire.entries.iter().flatten().any(|entry| entry == crossing));
+        let read_by_another = || {
+            wire_of(notch.leads).is_some_and(|(index, wire)| {
+                wire.value != value && wire.entries.len() > usize::from(replaced_entry(drawing, (index, wire), reader).is_some())
+            })
+        };
+        of_structure && crosses() && read_by_another()
+    })
+}
+
+/// The structure whose frame is `body`; none for the frame of the function.
+fn owner_of(drawing: &Drawing, body: usize) -> Option<&labcraft_diagram::Placed> {
+    drawing.bodies.get(body)?.owner.and_then(|owner| drawing.placed.get(owner))
+}
+
+/// The wire of `value` that crosses the edge of `structure`, as an entry names it beside the wires `others` (spec 11): by its input when the
+/// value reaches the structure by another wire too, a carry, or one inside that ends at the structure itself, as a `yield` does and as the
+/// new one does when it `ends_there`. None where `wire.route` writes no such entry: beside a wire of the value read by a second name, and for
+/// the selector, which serves as the notch of its value and is then the input 0.
+fn crossing_entry(drawing: &Drawing, others: &[(usize, &str)], (value, structure): (&str, &str), reader: &Port, ends_there: bool) -> Option<String> {
+    let whole = format!("{value} -> {structure}");
+    let (crossing, selector) = (format!("{whole}.{value}"), format!("{whole}.0"));
+    if enters_by_another_name(drawing, &crossing, (value, structure), reader) {
+        return None;
+    }
+    let inside = |body: usize| owner_of(drawing, body).is_some_and(|node| node.name == structure);
+    let drawn = |name: &str| others.iter().any(|&(_, other)| other == name);
+    let selects = drawn(&selector) && !drawn(&crossing);
+    let another = |name: &str| name.strip_prefix(&whole).and_then(|rest| rest.strip_prefix('.')).is_some_and(|input| !input.contains('.'));
+    if ends_there || others.iter().any(|&(body, name)| name == whole && inside(body)) {
+        (!selects).then_some(crossing)
+    } else if !selects && others.iter().any(|&(_, name)| name != crossing && another(name)) {
+        Some(crossing)
+    } else {
+        Some(whole)
+    }
+}
+
 /// The other terminal of the square of `port` on the edge of a loop (notation 5): that of the frame of the loop for that of
 /// the loop, and the reverse; none when no command wires one of them.
 fn facing(drawing: &Drawing, port: usize) -> Option<usize> {
@@ -514,8 +587,9 @@ impl Wiring {
 
     /// The route that a branch takes to `input`, in hundredths, and its points in units of its frame: down (or across,
     /// from a vertical) from its junction, then to the reader, as the drawing routes a wire through them (notation 2.2).
-    /// None but for a branch to an input of its own body; the others take their junction automatically.
-    fn branch_route(&self, input: &Port) -> Option<(Path, Path)> {
+    /// None but for a branch to an input of its own body, whose wire has a name of its own (spec 11); the others take their junction
+    /// automatically.
+    fn branch_route(&self, drawing: &Drawing, input: &Port) -> Option<(Path, Path)> {
         let branch = self.branch?;
         // An input that no command names has no route to write.
         if input.body != branch.body || !input.input || input.name.is_empty() || input.name.starts_with("output ") {
@@ -524,6 +598,10 @@ impl Wiring {
         // A value of a variadic parameter has no name that `wire.route` takes yet (spec 11): its junction is automatic.
         let numbered = |name: &str| name.contains('.') || name.starts_with(|letter: char| letter.is_ascii_digit());
         if input.name.split_once('.').is_some_and(|(_, name)| numbered(name)) {
+            return None;
+        }
+        let name = format!("{} -> {}", drawing.ports.get(self.from)?.value, reader_entry(drawing, input)?);
+        if other_entries(drawing, input).any(|(_, other)| other == name) {
             return None;
         }
         let (j, to) = (branch.at, (input.x, input.y));
@@ -546,7 +624,7 @@ impl Wiring {
         // Bends clicked after the junction give the routes of the drop, as `intent` writes them.
         if self.bends.is_empty()
             && let Some(input) = self.over.and_then(|over| drawing.ports.get(over))
-            && let Some((path, _)) = self.branch_route(input)
+            && let Some((path, _)) = self.branch_route(drawing, input)
         {
             return vec![path.into_iter().map(unit).collect()];
         }
@@ -635,17 +713,23 @@ impl Wiring {
                 None => (Vec::new(), self.bends.len()),
             }
         };
-        let reader_entry = reader_entry(drawing, reader);
+        let others: Vec<(usize, &str)> = other_entries(drawing, reader).collect();
         let mut routes: Vec<Route> = Vec::new();
+        let end = reader_entry(drawing, reader);
         for (into, mut via) in frames {
-            let name = match (into, &reader_entry) {
-                (Some(structure), _) => format!("{} -> {structure}", source.value),
-                (None, Some(end)) => format!("{} -> {end}", source.value),
-                // A reader that `wire.route` cannot name yet (a value of a variadic parameter, spec 11).
-                (None, None) => {
-                    left_out += via.len();
-                    continue;
+            let name = match into {
+                Some(structure) if through.is_empty() => {
+                    let ends_there = end.as_ref() == Some(&structure);
+                    crossing_entry(drawing, &others, (&source.value, &structure), reader, ends_there)
                 }
+                Some(structure) => Some(format!("{} -> {structure}", source.value)),
+                // None for a reader that `wire.route` cannot name: a value of a variadic parameter, or one of several wires of one name, as
+                // the `yield` of a value that another arm yields too (spec 11).
+                None => end.as_ref().map(|end| format!("{} -> {end}", source.value)).filter(|name| others.iter().all(|(_, other)| other != name)),
+            };
+            let Some(name) = name else {
+                left_out += via.len();
+                continue;
             };
             // `wire.route` takes 256 points at most (commands.md 6.7).
             if via.len() > MOST_BENDS {
@@ -877,7 +961,10 @@ impl Wiring {
                 let routes = if !self.bends.is_empty() {
                     self.routes(drawing, port, &through).0
                 } else {
-                    self.branch_route(target).map(|(_, points)| (format!("{} -> {}", source.value, wire_end(target)), points)).into_iter().collect()
+                    self.branch_route(drawing, target)
+                        .map(|(_, points)| (format!("{} -> {}", source.value, wire_end(target)), points))
+                        .into_iter()
+                        .collect()
                 };
                 let from = match &self.field {
                     Some(field) => format!("{}.{}", start_name(drawing, source), field.path),

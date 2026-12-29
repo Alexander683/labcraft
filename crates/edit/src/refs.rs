@@ -212,26 +212,8 @@ pub(crate) fn node_names(edit: &Edit, function: &Function) -> Vec<String> {
 
 /// The three names nearest to `text`, nearest first.
 pub(crate) fn nearest(text: &str, known: &[String]) -> Vec<String> {
-    let mut scored: Vec<(usize, &String)> = known.iter().map(|name| (distance(text, name), name)).collect();
+    let mut scored: Vec<(usize, &String)> = known.iter().map(|name| (labcraft_types::edit_distance(text, name), name)).collect();
     scored.sort();
     let bound = text.chars().count().max(3);
     scored.into_iter().filter(|(score, _)| *score <= bound).take(3).map(|(_, name)| name.clone()).collect()
-}
-
-/// The edit distance between two texts, in code points.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut current = Vec::with_capacity(b.len() + 1);
-        current.push(i + 1);
-        for (j, cb) in b.iter().enumerate() {
-            let substitute = previous.get(j).copied().unwrap_or(usize::MAX).saturating_add(usize::from(ca != *cb));
-            let insert = current.get(j).copied().unwrap_or(usize::MAX).saturating_add(1);
-            let delete = previous.get(j + 1).copied().unwrap_or(usize::MAX).saturating_add(1);
-            current.push(substitute.min(insert).min(delete));
-        }
-        previous = current;
-    }
-    previous.last().copied().unwrap_or(0)
 }

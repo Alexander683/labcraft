@@ -196,6 +196,15 @@ impl Part {
         self.keys().1
     }
 
+    /// What the status bar says when a line clicked in `Search` names something that the file no longer holds.
+    pub fn gone(self) -> &'static str {
+        match self {
+            Part::Node => "This node is no longer there: search again",
+            Part::Terminal => "This terminal is no longer there: search again",
+            Part::Element => "This element is no longer there: search again",
+        }
+    }
+
     /// Whether `selection` holds this one, `name`, alone.
     fn is_all_of(self, selection: &Selection, name: &str) -> bool {
         let of = match self {
@@ -789,6 +798,13 @@ impl Search {
     /// show.
     pub fn comes(&mut self, function: &str, (select, arm): ((Part, String), Option<usize>), centred: bool, now: f64) {
         self.wants(function, Wanted::Selected(select), arm, centred, now);
+    }
+
+    /// Drops a pending jump to `function` when its selection was refused because the item is gone.
+    pub fn drop_coming(&mut self, function: &str) {
+        if self.coming.as_ref().is_some_and(|coming| coming.function == function) {
+            self.coming = None;
+        }
     }
 
     /// The node that a problem on `line` of `function` names is to be selected once it is drawn, and brought into view.

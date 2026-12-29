@@ -694,3 +694,47 @@ fn cmd_shift_f_on_macos_searches_from_the_text() {
     assert!(header(&harness, "Search").is_some());
     assert!(!harness.state().host.sent.borrow().iter().any(|(id, _)| id == "file.format" || id == "file.write"));
 }
+
+/// Clicking a stale `Search` or `Find every use` line whose node or terminal was deleted shows the function
+/// and tells the user in plain words instead of a raw `view.select` command error (#1301).
+#[test]
+fn clicking_a_deleted_node_or_terminal_in_search_says_so_in_user_words() {
+    // 1. `Find every use`: delete the node `a = bench.settle(x)` and click its stale line.
+    let mut harness = project();
+    show_function(&mut harness, "settle");
+    find(&mut harness);
+    let without_a = MAIN.replace("    a = bench.settle(x)\n    b = core.add(a, 1.0)\n", "    b = core.add(x, 1.0)\n");
+    run_in_palette(&mut harness, &format!("file.write {}", json!({ "path": "main.lcf", "text": without_a })));
+    settle(&mut harness);
+    project_lines::click_line(&mut harness, "a = bench.settle(x)  8");
+    steps(&mut harness, 8);
+    assert_eq!(shown(&harness).0.as_deref(), Some("main"));
+    assert!(harness.query_by_label_contains("This node is no longer there: search again").is_some());
+    assert!(harness.query_by_label_contains("view.select:").is_none());
+
+    // 2. `Search` (text): delete a node (`volts`) and click its stale result.
+    let mut harness = meters();
+    show_function(&mut harness, "bench.scale_volts");
+    type_search(&mut harness, "volts");
+    let without_volts = METER.replace("    volts = core.min(limit, 1 V)\n    y = core.max(volts, limit)\n", "    y = limit\n");
+    run_in_palette(&mut harness, &format!("file.write {}", json!({ "path": "meter.lcf", "text": without_volts })));
+    settle(&mut harness);
+    project_lines::click_line(&mut harness, "volts = core.min(limit, 1 V)  9");
+    steps(&mut harness, 8);
+    assert_eq!(shown(&harness).0.as_deref(), Some("meter"));
+    assert!(harness.query_by_label_contains("This node is no longer there: search again").is_some());
+    assert!(harness.query_by_label_contains("view.select:").is_none());
+
+    // 3. `Find every use` of a type: delete the terminal `input step: Step` and click its stale line.
+    let mut harness = project();
+    open_menu(&mut harness, "type Step");
+    choose_entry(&mut harness, ENTRY);
+    let without_step = "labcraft 1\n\nfn ramp(volts: f64) -> (y: f64) {\n    y = settle(volts)\n}\n";
+    run_in_palette(&mut harness, &format!("file.write {}", json!({ "path": "bench/ramp.lcf", "text": without_step })));
+    settle(&mut harness);
+    project_lines::click_line(&mut harness, "input step: Step  3");
+    steps(&mut harness, 8);
+    assert_eq!(shown(&harness).0.as_deref(), Some("bench.ramp"));
+    assert!(harness.query_by_label_contains("This terminal is no longer there: search again").is_some());
+    assert!(harness.query_by_label_contains("view.select:").is_none());
+}

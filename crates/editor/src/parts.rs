@@ -64,20 +64,18 @@ fn has_until(drawing: &Drawing, placed: usize) -> bool {
     drawing.placed.get(placed).is_some_and(|node| drawing.ports.iter().any(|port| node.holds.contains(&port.body) && port.part == "until"))
 }
 
-/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is. The
-/// structure has a terminal of its own at that very point, the initial value of a carry or the output of a `collect`,
-/// which names no part and which the pointer finds first.
+/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is: that terminal, or
+/// the one inside of its square when it is the one outside, the initial value of a carry or the output of a `collect`, which
+/// names no part (notation 5.1).
 fn terminal_of_a_part(drawing: &Drawing, placed: usize, port: usize) -> Option<&Port> {
     let found = drawing.ports.get(port).filter(|found| found.placed == Some(placed))?;
-    let here = |other: &&Port| other.placed == Some(placed) && (other.x, other.y) == (found.x, found.y) && !other.part.is_empty();
-    drawing.ports.iter().find(here)
+    Some(found).filter(|found| !found.part.is_empty()).or_else(|| drawing.ports.get(found.facing?).filter(|other| !other.part.is_empty()))
 }
 
-/// The input of the loop `placed` where the carry whose terminal on the left edge is `left` starts: its initial value, at
-/// the same point.
-fn initial_of<'d>(drawing: &'d Drawing, placed: usize, left: &Port) -> Option<&'d Port> {
-    let here = |port: &&Port| port.placed == Some(placed) && port.input && port.part.is_empty() && (port.x, port.y) == (left.x, left.y);
-    drawing.ports.iter().find(here)
+/// The input of a loop where the carry whose terminal on the left edge is `left` starts: its initial value, outside
+/// of the same square.
+fn initial_of<'d>(drawing: &'d Drawing, left: &Port) -> Option<&'d Port> {
+    drawing.ports.get(left.facing?)
 }
 
 /// "Type…" of the terminal `found` of a carry of the loop `placed`, on either edge: the carry, and what its list says of
@@ -88,9 +86,9 @@ fn initial_of<'d>(drawing: &'d Drawing, placed: usize, left: &Port) -> Option<&'
 /// the type the carry has now, which the list opens on, when `check` knows it.
 fn retype(drawing: &Drawing, placed: usize, found: &Port) -> Option<Retype> {
     let carry = found.part.strip_prefix("carry ")?.to_owned();
-    // The initial value enters where the terminal of the carry on the left edge stands.
+    // The initial value enters by the square of the terminal of the carry on the left edge.
     let left = drawing.ports.iter().find(|port| port.placed == Some(placed) && !port.input && port.part == found.part)?;
-    let initial = initial_of(drawing, placed, left)?;
+    let initial = initial_of(drawing, left)?;
     let type_of = |port: &Port| port.ty.and_then(|ty| drawing.types.get(ty)).cloned();
     let now = type_of(left);
     if !initial.typed || initial.untyped_start {
@@ -111,15 +109,11 @@ fn retype(drawing: &Drawing, placed: usize, found: &Port) -> Option<Retype> {
     Some(Retype { carry, no_type, now })
 }
 
-/// The name that the body of the loop `placed` reads the value of its `notch` under: that of the value, or one that a line
+/// The name that the body of a loop reads the value of its `notch` under: that of the value, or one that a line
 /// gives it (`a = b`, R-4), which the notch does not show. Each has a notch of its own.
-fn name_read(drawing: &Drawing, placed: usize, notch: &Port) -> Option<String> {
-    let body = *drawing.placed.get(placed)?.holds.first()?;
-    let inside = drawing.groups.iter().filter_map(|group| group.wire.as_ref()).filter(|wire| wire.body == body);
-    inside
-        .flat_map(|wire| wire.readers.iter().zip(&wire.entries))
-        .filter(|(reader, _)| reader.1.first() == Some(&(notch.x, notch.y)))
-        .find_map(|(_, entry)| entry.as_deref()?.split_once(" -> ").map(|(name, _)| name.to_owned()))
+fn name_read(drawing: &Drawing, notch: &Port) -> Option<String> {
+    let wire = drawing.groups.get(notch.leads?)?.wire.as_ref()?;
+    wire.entries.iter().find_map(|entry| entry.as_deref()?.split_once(" -> ").map(|(name, _)| name.to_owned()))
 }
 
 impl PartsMenu {
@@ -140,8 +134,11 @@ impl PartsMenu {
         let read_inside =
             terminal.is_some_and(|found| drawing.ports.iter().any(|other| other.read && other.placed == Some(placed) && other.part == found.part));
         // Where an outer value enters a loop; an arm has no notch of its own (notation 5.2).
-        let notch = port.and_then(|at| drawing.ports.get(at)).filter(|found| found.notch && found.placed == Some(placed) && first.looping);
-        let outer = notch.and_then(|found| name_read(drawing, placed, found));
+        let notch = port.and_then(|at| drawing.ports.get(at)).filter(|found| found.placed == Some(placed) && first.looping).and_then(|found| {
+            // The terminal outside of its square, which has no name, stands for the one inside.
+            if found.notch { Some(found) } else { drawing.ports.get(found.facing?).filter(|other| other.notch) }
+        });
+        let outer = notch.and_then(|found| name_read(drawing, found));
         let type_of = |found: Option<&'_ Port>| found.and_then(|found| found.ty).and_then(|ty| drawing.types.get(ty));
         // A `collect` of errors gives an `[error]`; a notch has the type that its carry will have.
         let error = type_of(terminal).is_some_and(|text| text.trim_start_matches('[').trim_end_matches(']') == "error")
@@ -170,7 +167,7 @@ impl PartsMenu {
         // The terminal of a carry on the left edge gives its value to the body; the one on the right edge takes its `next`.
         let inline = terminal.filter(|found| !found.input).and_then(|found| {
             let carry = found.part.strip_prefix("carry ")?.to_owned();
-            Some(Inline { carry, why: initial_of(drawing, placed, found).and_then(|initial| initial.no_notch.clone()) })
+            Some(Inline { carry, why: initial_of(drawing, found).and_then(|initial| initial.no_notch.clone()) })
         });
         let retype = terminal.and_then(|found| retype(drawing, placed, found));
         Some(PartsMenu { structure: node.name.clone(), shape, part, only_clause, read_inside, outer, error, inline, retype })

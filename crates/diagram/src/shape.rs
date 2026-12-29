@@ -501,6 +501,10 @@ pub struct Group {
 pub struct TerminalsOf {
     /// The title of the arm, when the frame is that of an arm of a `match` or a `handle`.
     pub arm: Option<String>,
+    /// Which of its shapes a zoom under `zoom.coarse` leaves out, from one index up to another: the terminals and the signs of
+    /// the squares on the edge of a structure, which stay (notation 7). Not in the SVG.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fine: (usize, usize),
 }
 
 impl Group {
@@ -838,6 +842,18 @@ pub struct Port {
     /// A terminal of a frame: of the function, or of the body of a structure.
     #[cfg_attr(feature = "serde", serde(default))]
     pub frame: bool,
+    /// The box of the square on the edge of a structure that it is a terminal of, where a value crosses (notation 5), in
+    /// hundredths: its two terminals share it. None for another terminal, that of an arm unfolded too, which is not beside it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub square: Option<Area>,
+    /// The terminal on the other side of its square on the edge of a loop (notation 5), by its index in [`Drawing::ports`]: that
+    /// of the loop for that of its frame, and the reverse. None for another terminal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub facing: Option<usize>,
+    /// For a notch, the group of the wires that leave it inside its frame, by its index in [`Drawing::groups`]: the arms of a
+    /// structure in tabs share the place of the notch, so its place does not tell. None for another terminal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub leads: Option<usize>,
     /// A notch: an outer value read inside a structure, whose body ([`Port::body`]) is the one that binds it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub notch: bool,
@@ -944,6 +960,15 @@ pub struct Port {
     /// for a type that is not known, for an element parameter and for another terminal.
     #[cfg_attr(feature = "serde", serde(default))]
     pub on_panel: String,
+}
+
+impl Drawing {
+    /// How far left the terminals of the placed node `placed` stand, in hundredths: its left edge, or the furthest terminal
+    /// outside of a square on the edge of a structure (notation 5).
+    pub(crate) fn furthest_left(&self, placed: usize) -> i64 {
+        let edge = self.placed.get(placed).map_or(0, |node| node.x);
+        self.ports.iter().filter(|port| port.placed == Some(placed) && !port.frame).map(|port| port.x).fold(edge, i64::min)
+    }
 }
 
 impl Port {

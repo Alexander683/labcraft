@@ -12,6 +12,7 @@ use labcraft_types::{Name, TyId, cut_text};
 
 use crate::constant::{Constant as Written, Form};
 
+use super::Within;
 use super::{
     Base, BodyOf, Builder, CONSTANT_BYTES, Counts, Edge, End, Family, FrameTerminal, Graph, Kind, Node, Slot, Structure, StructureKind, Terminal,
     TooLarge, Walked, Way, Wire, path_text,
@@ -342,7 +343,8 @@ impl<'a> Builder<'a> {
                                     if super::is_constant(operand, self.resolved()) { self.constant_text(operand) } else { "\u{B7}".to_owned() }
                                 };
                                 terminal.start = Some(format!("{}..{}", bound(&clause.source), bound(end)));
-                                terminal.two_points = self.both_wired(&clause.source, end);
+                                terminal.wired =
+                                    [&clause.source, end].into_iter().filter(|bound| !super::is_constant(bound, self.resolved())).count();
                             }
                             frame.left.push(terminal)
                         }
@@ -1030,6 +1032,8 @@ pub(super) fn structure_pairs(graph: &mut Graph<'_>, flow: &Flow) {
         let first_error_output = node.outputs.iter().position(|terminal| terminal.family == Family::ERROR);
         let inputs = node.inputs.len();
         let bodies = node.bodies.clone();
+        // The outputs of a loop are the first terminals of its right edge: hollow outside when the line binds one to `_`.
+        let ignored: Vec<bool> = if kind.loops() { node.outputs.iter().map(|output| output.ignored).collect() } else { Vec::new() };
         let mut pair = None;
         let inputs_at: Vec<Vec<(usize, usize)>> = match kind {
             // An input of a loop is the terminal of the same index on the left of its body.
@@ -1064,6 +1068,19 @@ pub(super) fn structure_pairs(graph: &mut Graph<'_>, flow: &Flow) {
         if let Some(Node { kind: Kind::Structure(structure), .. }) = graph.nodes.get_mut(index) {
             structure.inputs_at = inputs_at;
             structure.pair = pair;
+        }
+        let binds =
+            || bodies.iter().filter_map(|&body| graph.bodies.get(body)).any(|body| body.left.iter().any(|terminal| terminal.edge == Edge::Bound));
+        let within = if kind.loops() { Within::Loop } else { Within::Arm { binds: binds() } };
+        for &body in &bodies {
+            if let Some(body) = graph.bodies.get_mut(body) {
+                body.right
+                    .iter_mut()
+                    .zip(&ignored)
+                    .filter(|(found, _)| found.crosses())
+                    .for_each(|(found, &ignored)| found.terminal.ignored = ignored);
+                body.left.iter_mut().chain(&mut body.right).for_each(|terminal| terminal.within = within);
+            }
         }
     }
 }

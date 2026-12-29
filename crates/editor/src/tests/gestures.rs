@@ -222,8 +222,8 @@ fn alt_and_a_drag_on_the_dot_of_an_output_of_the_frame_move_it() {
 }
 
 /// The menu of a structure opened by a right-click on the terminal of each of its parts has that part to remove (notation
-/// 2.6, "Removing a part"), on either edge for a carry, and knows whether the body reads it: the structure has its own
-/// terminal at the same point, which names no part (#741). Away from a terminal, it has none.
+/// 2.6, "Removing a part"), on either edge for a carry, and knows whether the body reads it; so has that of the terminal of the
+/// structure on the other side of the square, which names no part (#741). Away from a terminal, it has none.
 #[test]
 fn a_right_click_on_the_terminal_of_a_part_offers_to_remove_it() {
     let text = "labcraft 1\n\nuse core\n\nfn main(xs: [f64]) -> (n: i32, all: [f64], top: f64) {\n    n, m, all, top = for v in xs, k in 0..3, carry n = 0, carry m = 0.0 {\n        w = core.abs(v)\n        next m = w\n        next n = core.add(n, 1)\n        collect w\n        last w\n    }\n}\n";
@@ -250,7 +250,11 @@ fn a_right_click_on_the_terminal_of_a_part_offers_to_remove_it() {
     ] {
         let port = of_the_frame.iter().find(|port| port.caption == caption).unwrap_or_else(|| panic!("no terminal {caption}"));
         let at = Pos2::new(port.x as f32, port.y as f32) / 100.0;
-        assert_eq!(menu_at(at), (Some(part.to_owned()), read), "{caption}");
+        // The one outside is 8 from the edge, as the one inside.
+        let out = Vec2::new(if port.input { 16.0 } else { -16.0 }, 0.0);
+        for at in [at, at + out / 2.0, at + out] {
+            assert_eq!(menu_at(at), (Some(part.to_owned()), read), "{caption} at {at}");
+        }
     }
     // The header of the structure, above its terminals.
     let placed = of_the_frame[0].placed.and_then(|placed| drawn.placed.get(placed)).unwrap();
@@ -280,16 +284,16 @@ fn of_the_loop(drawing: &Drawing, frame: bool, input: bool, name: &str) -> Pos2 
     Pos2::new(port.x as f32, port.y as f32) / 100.0
 }
 
-/// At the `↻` of a carry, the loop and its frame have each a terminal: a wire drawn from there into the loop starts from the
-/// value of the carry, or goes back from its `next`, and one drawn out of it from its first value, or from the output of
+/// At the `↻` of a carry, the loop and its frame have each a terminal, 8 from the edge: a wire drawn from there into the loop
+/// starts from the value of the carry, or goes back from its `next`, and one drawn out of it from its first value, or from the output of
 /// the loop; so does one from an `in` clause (notation 2.6; decision of the owner, 2026-12-19, #741). By a drag and by
 /// clicks.
 #[test]
 fn a_wire_from_a_carry_is_that_of_the_side_it_goes_to() {
     let drawn = drawing(CARRY, &ViewState::default());
     let (carry, next) = (of_the_loop(&drawn, true, false, "n"), of_the_loop(&drawn, true, true, "n.next.n"));
-    assert_eq!(carry, of_the_loop(&drawn, false, true, "n.n"), "the two are at one point");
-    assert_eq!(next, of_the_loop(&drawn, false, false, "n"), "the two are at one point");
+    assert_eq!(carry - Vec2::new(16.0, 0.0), of_the_loop(&drawn, false, true, "n.n"), "the two are on one square");
+    assert_eq!(next + Vec2::new(16.0, 0.0), of_the_loop(&drawn, false, false, "n"), "the two are on one square");
     let clause = of_the_loop(&drawn, true, false, "v");
     let cases = [
         ("the value of the carry", carry, port_of(&drawn, "w.b", true), ("n", "w.b")),
@@ -344,7 +348,8 @@ fn a_wire_from_a_carry_ends_on_the_edge_of_its_loop() {
             let intents = drag_with(&ctx, &mut canvas, (from, to), 0.2, &on_wire());
             let wired = intents.iter().any(|intent| matches!(intent, Intent::Wire { from, to, .. } if from == source && to == "n.next.m"));
             assert!(wired, "{source}, {past} past the terminal: {intents:?}");
-            let edge = Pos2::new(next.x + past, header);
+            // The edge is 8 past the terminal inside.
+            let edge = Pos2::new(next.x + 8.0 + past, header);
             for clicks in [false, true] {
                 let (ctx, mut canvas) = canvas_of(&drawn);
                 let intents = if clicks {
@@ -371,13 +376,13 @@ fn a_wire_led_inside_a_loop_stays_that_of_its_carry() {
         format!("labcraft 1\n\nuse core\n\nfn main(xs: [f64]) -> (y: f64) {{\n{}{}    y = 0.0\n}}\n", of("one", first), of("two", second))
     };
     let drawn = drawing(&text("n", "k"), &ViewState::default());
-    // The carry of the loop `k`, drawn first.
-    let carry = of_the_loop(&drawn, true, false, "n");
+    // The first value of the carry of the loop `k`, drawn first.
+    let carry = of_the_loop(&drawn, false, true, "k.n");
     assert_eq!(drawn.placed[0].name, "k");
     let led = || {
         let (ctx, mut canvas) = canvas_of(&drawn);
         click_with(&ctx, &mut canvas, carry, 0.2, egui::Modifiers::NONE, &on_wire());
-        frame_with(&ctx, &mut canvas, 1.0, vec![egui::Event::PointerMoved(carry + Vec2::new(20.0, 0.0))]);
+        frame_with(&ctx, &mut canvas, 1.0, vec![egui::Event::PointerMoved(carry + Vec2::new(36.0, 0.0))]);
         canvas
     };
     let from = |canvas: &Canvas| {
@@ -577,6 +582,57 @@ fn a_wire_from_a_notch_keeps_its_start_in_a_new_drawing() {
     canvas.set_drawing(changed, false);
     click_with(&ctx, &mut canvas, after, 1.0, egui::Modifiers::NONE, &none);
     assert!(canvas.wiring.is_none(), "the second click gives it up");
+}
+
+/// The whole square of a notch is its start (notation 5): a second click gives the wire up on its middle, 8 right of the
+/// terminal outside, as on that terminal; on the canvas beside it, it does not. So it is for an arm, and for a loop.
+#[test]
+fn a_second_click_on_the_square_of_a_notch_gives_the_wire_up() {
+    let of_a_loop = "labcraft 1\n\nuse core\n\nfn main(x: f64, xs: [f64]) -> (y: f64) {\n    y = for v in xs {\n        a = core.add(v, x)\n        last a\n    }\n}\n";
+    for text in [READ_IN_AN_ARM, of_a_loop] {
+        let drawn = drawing(text, &ViewState::default());
+        let notch = notch_of(&drawn, "y", "x");
+        for (first, second, gone) in [((0.0, 0.0), (8.0, 0.0), true), ((8.0, 0.0), (8.0, 4.0), true), ((8.0, 0.0), (-12.0, 14.0), false)] {
+            let (ctx, mut canvas) = canvas_of(&drawn);
+            click_with(&ctx, &mut canvas, notch + Vec2::from(first), 0.2, egui::Modifiers::NONE, &on_wire());
+            assert!(canvas.wiring.is_some(), "{first:?}");
+            click_with(&ctx, &mut canvas, notch + Vec2::from(second), 1.0, egui::Modifiers::NONE, &on_wire());
+            assert_eq!(canvas.wiring.is_none(), gone, "{first:?} then {second:?}\n{text}");
+        }
+    }
+}
+
+/// The whole square of a carry takes a wire (notation 5): one from outside for its first value, one from inside for its `next`, across the
+/// 12 of the square; beside it, the edge of a `for` still takes a clause.
+#[test]
+fn the_whole_square_of_a_carry_takes_a_wire() {
+    let drawn = drawing(CARRY, &ViewState::default());
+    let (first, next) = (of_the_loop(&drawn, false, true, "n.n"), of_the_loop(&drawn, true, true, "n.next.n"));
+    let cases = [
+        ("s", port_of(&drawn, "s", false), first + Vec2::new(8.0, 0.0), "n.n"),
+        ("w", port_of(&drawn, "w", false), next + Vec2::new(8.0, 0.0), "n.next.n"),
+    ];
+    for (source, from, middle, reader) in cases {
+        for across in [-5.0, 0.0, 5.0] {
+            let (ctx, mut canvas) = canvas_of(&drawn);
+            let intents = drag_with(&ctx, &mut canvas, (from, middle + Vec2::new(across, 0.0)), 0.2, &on_wire());
+            let wired = intents.iter().any(|intent| matches!(intent, Intent::Wire { from, to, .. } if from == source && to == reader));
+            assert!(wired, "{source}, {across} from the middle: {intents:?}");
+        }
+    }
+}
+
+/// A double-click on the square of a carry opens the field of its first value (notation 2.7), as on its terminal outside.
+#[test]
+fn a_double_click_on_the_square_of_a_carry_opens_its_first_value() {
+    let drawn = drawing(CARRY, &ViewState::default());
+    let first = of_the_loop(&drawn, false, true, "n.n");
+    for across in [0.0, 8.0, 13.0] {
+        let (ctx, mut canvas) = canvas_of(&drawn);
+        double_click(&ctx, &mut canvas, first + Vec2::new(across, 0.0), 0.2);
+        let kind = canvas.field.as_ref().map(|field| field.kind.clone());
+        assert_eq!(kind, Some(FieldKind::Constant { to: "n.n".to_owned(), arm: None, held: true }), "{across}");
+    }
 }
 
 /// The menu of the notch of `value` on the structure `node`, right-clicked `aside` units beside it, then its entry

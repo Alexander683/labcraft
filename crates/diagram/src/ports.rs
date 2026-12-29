@@ -7,8 +7,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use labcraft_check::primitives::PrimitiveTy;
 use labcraft_types::{Fit, FitKey, Ty, TyId, TypeTable, Unit};
 
+use crate::crossing::{self, Crossing};
 use crate::graph::{self, Edge, Graph, Kind, StructureKind};
-use crate::place::{Placement, TerminalLabel};
+use crate::place::{Placement, TerminalLabel, crossing_in};
 use crate::reframing::{Names, Source, inputs, waits};
 use crate::shape::{Area, Drawing, FieldOf, FieldPill, Holds, PillOf, Port};
 use crate::size;
@@ -25,12 +26,17 @@ pub(crate) struct NodeTerminals {
     pub constants: Vec<Option<Area>>,
 }
 
+/// Where the terminals that the arms of a structure in tabs share are, in hundredths: by the body of the arm, whether it is on
+/// its right, and the index of the terminal there.
+pub(crate) type Shared = HashMap<(usize, bool, usize), (i64, i64)>;
+
 /// What `shapes` knows of a drawing that the ports need.
 pub(crate) struct Context<'a, 'g> {
     pub graph: &'a Graph<'g>,
     pub placement: &'a Placement,
     /// By node of the graph.
     pub terminals: &'a [Option<NodeTerminals>],
+    pub shared: &'a Shared,
     pub placed_of: &'a [Option<usize>],
     pub command_names: &'a [Option<String>],
     pub within: &'a dyn Fn(usize) -> Option<usize>,
@@ -91,9 +97,18 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
             }
         }
     }
+    // The terminals outside of the squares of the loops, by the body, whether it is on its right, and the terminal inside.
+    let mut outside: HashMap<(usize, bool, usize), usize> = HashMap::new();
     for (index, node) in graph.nodes.iter().enumerate() {
         let (Some(Some(at)), Some(&Some(placed))) = (context.terminals.get(index), context.placed_of.get(index)) else { continue };
         let structure = matches!(node.kind, Kind::Structure(_));
+        // The squares of a loop are found with its frame, below, for its two terminals; those of another structure are its own.
+        let (of_a_loop, of_arms) = match &node.kind {
+            Kind::Structure(found) if found.kind.loops() => (Some(found), None),
+            Kind::Structure(found) => (None, Some(found)),
+            _ => (None, None),
+        };
+        let loop_body = node.bodies.first().copied().filter(|_| of_a_loop.is_some());
         let name = context.command_names.get(index).cloned().flatten().unwrap_or_default();
         let unnamed = node.inputs.iter().filter(|input| input.name.is_empty()).count();
         let mut rank = 0;
@@ -178,6 +193,11 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 input: true,
                 order: false,
                 frame: false,
+                leads: None,
+                square: of_arms
+                    .and_then(|found| crossing_in(graph, node, found, input))
+                    .map(|crossing| crossing.area((x + crossing::terminal_at(), y))),
+                facing: None,
                 notch: false,
                 family,
                 never,
@@ -220,6 +240,9 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
             {
                 constant.home = home(&port, size);
             }
+            if let (Some(body), Some(&(_, left))) = (loop_body, of_a_loop.and_then(|found| found.inputs_at.get(input)?.first())) {
+                outside.entry((body, false, left)).or_insert(ports.len());
+            }
             ports.push(port);
         }
         for (rank, (terminal, &(x, y))) in node.outputs.iter().zip(&at.outputs).enumerate() {
@@ -244,6 +267,9 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 input: false,
                 order: false,
                 frame: false,
+                leads: None,
+                facing: None,
+                square: of_arms.map(|_| Crossing::passing(terminal).area((x - crossing::terminal_at(), y))),
                 notch: false,
                 family: family_key(terminal.family),
                 never: String::new(),
@@ -276,6 +302,9 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 no_notch: None,
                 on_panel: String::new(),
             };
+            if let Some(body) = loop_body {
+                outside.insert((body, true, rank), ports.len());
+            }
             ports.push(port);
         }
         // A call that has none has one where it would stand, when a command can name it (notation 2.7).
@@ -297,6 +326,9 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 input: true,
                 order: true,
                 frame: false,
+                leads: None,
+                square: None,
+                facing: None,
                 notch: false,
                 family: String::new(),
                 never: String::new(),
@@ -352,8 +384,11 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
             }
         }
         for (right, terminals, heights) in [(false, &of.left, &frame.left), (true, &of.right, &frame.right)] {
-            let x = if right { frame.x + frame.width } else { frame.x };
+            let edge = if right { frame.x + frame.width } else { frame.x };
             for (index, (terminal, &height)) in terminals.iter().zip(heights).enumerate() {
+                let crossing = Crossing::of(terminal);
+                let shared = context.shared.get(&(body, right, index)).copied();
+                let (x, y) = shared.unwrap_or_else(|| terminal.stands((edge, frame.y + height), right));
                 let (input, name) = match (terminal.edge, right) {
                     (Edge::Output, true) if body == 0 => (true, format!("output {}", terminal.terminal.name)),
                     // What a body is given: an input of the function, a carry, an `in` clause, a value bound by a pattern,
@@ -429,10 +464,10 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 };
                 let label = TerminalLabel::of(terminal);
                 let constant =
-                    label.constant.as_ref().map(|boxed| (label.at(right, x).constant, boxed.top(frame.y + height), boxed.width, boxed.height));
+                    label.constant.as_ref().map(|boxed| (label.at(right, edge).constant, boxed.top(frame.y + height), boxed.width, boxed.height));
                 let port = Port {
                     x,
-                    y: frame.y + height,
+                    y,
                     placed,
                     within: (context.within)(body),
                     // An outer value read inside is the value of a body around, the one that binds the name that its notch shows.
@@ -440,6 +475,17 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     input,
                     order: false,
                     frame: true,
+                    leads: groups.get(&(body, end)).copied().filter(|_| terminal.edge == Edge::Notch),
+                    facing: crossing.as_ref().and_then(|_| outside.get(&(body, right, index)).copied()),
+                    // Of a loop, on the edge of its frame; an arm in tabs shares that of its structure.
+                    square: match (&crossing, shared) {
+                        (Some(crossing), _) => Some(crossing.area((edge, frame.y + height))),
+                        (None, Some((x, y))) => {
+                            let edge = if right { x + crossing::terminal_at() } else { x - crossing::terminal_at() };
+                            Some(Crossing::passing(&terminal.terminal).area((edge, y)))
+                        }
+                        (None, None) => None,
+                    },
                     notch: terminal.edge == Edge::Notch,
                     family: family_key(terminal.terminal.family),
                     // An element parameter is no value: its `ui.get` and `ui.set` nodes name it (spec 10.1).
@@ -499,6 +545,10 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     no_notch: None,
                     on_panel: String::new(),
                 };
+                let inside = ports.len();
+                if let Some(other) = port.facing.and_then(|other| ports.get_mut(other)) {
+                    (other.facing, other.square) = (Some(inside), port.square);
+                }
                 ports.push(port);
             }
         }
@@ -669,6 +719,11 @@ fn family_key(family: graph::Family) -> String {
         graph::Base::Unknown if family.dimensions == 0 => String::new(),
         base => format!("{base:?}/{}", family.dimensions),
     }
+}
+
+/// How many dimensions the values of a family have, by its key ([`Port::family`]): 0 for a value that is no array.
+pub(crate) fn dimensions_of(key: &str) -> u8 {
+    key.rsplit_once('/').and_then(|(_, dimensions)| dimensions.parse().ok()).unwrap_or(0)
 }
 
 /// Whether a value of the family `found` goes to an input that takes the family `expected`: the same family, or for an

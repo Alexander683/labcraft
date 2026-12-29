@@ -2786,7 +2786,7 @@ impl Canvas {
     }
 
     /// Whether the terminal `port` is selected alone (notation 2.6): in focus, by a click or by the keys; of the frame of the
-    /// function, held by the selection. The two terminals at one point of a structure count as one: they show one ring.
+    /// function, held by the selection. The two terminals of a square of a loop count as one.
     fn terminal_selected(&self, drawing: &Drawing, port: usize) -> bool {
         self.port_focus.is_some_and(|focus| wiring::at_one_point(drawing, focus, port)) || self.selected_frame_terminal(drawing) == Some(port)
     }
@@ -2806,7 +2806,9 @@ impl Canvas {
         let (drawing, zoom) = (&frame.drawing, self.viewport.zoom);
         let Some(wiring) = &self.wiring else { return false };
         match wiring.start {
-            Some(notch) => notch.distance(at) <= (6.0 / zoom).max(5.0),
+            // As near as a click takes it, the whole of its square.
+            Some(notch) => wiring::notch_near(drawing, at, (6.0 / zoom).max(5.0), &|within| frame.visible(within))
+                .is_some_and(|(_, near)| wiring::centre(near) == notch),
             None => {
                 terminal_near(drawing, at, zoom, &|within| frame.visible(within)).is_some_and(|near| wiring::at_one_point(drawing, near, wiring.from))
             }
@@ -3456,9 +3458,9 @@ impl Canvas {
             ctx.request_repaint();
         }
         let step = self.viewport.step(frame.now);
-        let key = paint::Key { generation: self.generation, theme, step: step.to_bits(), pixels: ctx.pixels_per_point().to_bits() };
-        self.painter.begin(ctx, key);
         let coarse = zoom < style::factor(style::coarse_zoom());
+        let key = paint::Key { generation: self.generation, theme, step: step.to_bits(), pixels: ctx.pixels_per_point().to_bits(), coarse };
+        self.painter.begin(ctx, key);
         let put = |painted: &Painted, offset: Vec2| painted.paint(&painter, to_screen(offset), zoom / step, zoom, texts);
         // The title of the function, then each group in the order of drawing, then the tabs, then the marks.
         if let Some(painted) = self.painter.loose(ctx, drawing, theme, step) {
@@ -4260,7 +4262,7 @@ impl Canvas {
             let ink = if near { select } else { select.gamma_multiply(0.7) };
             let (top, bottom) = (screen(Pos2::new(edge.x, edge.top)), screen(Pos2::new(edge.x, edge.bottom)));
             painter.line_segment([top, bottom], egui::Stroke::new((3.0 * zoom).max(2.0), ink));
-            let galley = painter.layout_no_wrap(edge.makes, egui::FontId::proportional((11.0 * zoom).clamp(9.0, 16.0)), ink);
+            let galley = painter.layout_job(signed(painter.ctx(), &edge.makes, (11.0 * zoom).clamp(9.0, 16.0), ink, f32::INFINITY));
             let middle = screen(wiring.at).y.clamp(top.y, bottom.y);
             let height = galley.size().y;
             // Over the wire, which comes in at its height.
@@ -4617,16 +4619,17 @@ fn in_a_node(drawing: &Drawing, index: &Index, at: Pos2, visible: &dyn Fn(Option
     node.and_then(|placed| drawing.placed.get(placed)).is_some_and(|found| found.holds.is_empty())
 }
 
-/// The terminal nearest `at` within `reach` units, shown, that a command wires.
+/// The terminal nearest `at` within `reach` units, shown, that a command wires: for one inside of the square of a loop that
+/// no command names, a `collect` whose output has the name of an output of the function, the one outside.
 fn port_at(drawing: &Drawing, at: Pos2, reach: f32, visible: &dyn Fn(Option<usize>) -> bool) -> Option<usize> {
     drawing
         .real_ports()
         .iter()
         .enumerate()
-        .filter(|(_, port)| !port.name.is_empty() && visible(port.within))
-        .map(|(index, port)| (index, wiring::distance(port, at)))
-        .filter(|(_, distance)| *distance <= reach)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|(_, port)| (!port.name.is_empty() || port.frame && port.square.is_some()) && visible(port.within))
+        .filter(|(_, port)| wiring::distance(port, at) <= reach)
+        .filter_map(|(index, port)| Some((wiring::named_of_its_square(drawing, index)?, port)))
+        .min_by(|a, b| wiring::nearer(a.1, b.1, at))
         .map(|(index, _)| index)
 }
 
@@ -4667,10 +4670,27 @@ pub(crate) fn arms_shown(drawing: &Drawing, shown: &Shown) -> Vec<bool> {
     result
 }
 
+/// The text `text` in the font of the panels, `width` points wide at most, its [`wiring::SIGNS`] in the font of the notation.
+fn signed(ctx: &egui::Context, text: &str, size: f32, ink: egui::Color32, width: f32) -> egui::text::LayoutJob {
+    let of_the_notation = fonts::has_family(ctx);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    for part in text.split_inclusive(wiring::SIGNS) {
+        let (plain, sign) = part.split_at(part.trim_end_matches(wiring::SIGNS).len());
+        for (run, notation) in [(plain, false), (sign, of_the_notation)] {
+            if !run.is_empty() {
+                let family = if notation { fonts::family() } else { egui::FontFamily::Proportional };
+                job.append(run, 0.0, egui::TextFormat::simple(egui::FontId::new(size, family), ink));
+            }
+        }
+    }
+    job
+}
+
 /// A note beside the pointer, its top-left corner at `corner` on the screen: the reason of a refusal, or the passages out
 /// of loops, in `ink` on the canvas (notation 2.5).
 fn paint_note(painter: &egui::Painter, theme: Theme, corner: Pos2, text: String, ink: egui::Color32) {
-    let galley = painter.layout(text, egui::FontId::proportional(13.0), ink, 360.0);
+    let galley = painter.layout_job(signed(painter.ctx(), &text, 13.0, ink, 360.0));
     let area = Rect::from_min_size(corner, galley.size()).expand(4.0);
     painter.rect(area, 3.0, theme.color("canvas.fill"), egui::Stroke::new(1.0, ink), egui::StrokeKind::Inside);
     painter.galley(corner, galley, ink);

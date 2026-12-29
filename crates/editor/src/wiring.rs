@@ -9,8 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use labcraft_diagram::{
-    Drawing, FieldFit, FieldOf, Group, Holds, Port, Refusal, Verdict, constant_wiring, field_wiring, fields_for, occupied, refusal_of, value_of,
-    wiring,
+    Drawing, FieldFit, FieldOf, Holds, Port, Refusal, Verdict, constant_wiring, field_wiring, fields_for, occupied, refusal_of, value_of, wiring,
 };
 
 /// A terminal within this many units of the pointer takes a wire dropped there *(proposed)*, or 10 points on the screen
@@ -159,21 +158,25 @@ fn reader_entry(drawing: &Drawing, reader: &Port) -> Option<String> {
     Some(wire_end(reader))
 }
 
-/// The other terminal at the point of `port`: that of the frame of a structure for that of the structure, and the reverse;
-/// none when no command wires one of them.
+/// The other terminal of the square of `port` on the edge of a loop (notation 5): that of the frame of the loop for that of
+/// the loop, and the reverse; none when no command wires one of them.
 fn facing(drawing: &Drawing, port: usize) -> Option<usize> {
-    let found = drawing.ports.get(port).filter(|found| found.placed.is_some() && !found.name.is_empty())?;
-    drawing.ports.iter().position(|other| {
-        other.placed == found.placed && other.frame != found.frame && (other.x, other.y) == (found.x, found.y) && !other.name.is_empty()
-    })
+    let other = drawing.ports.get(port).filter(|found| !found.name.is_empty())?.facing?;
+    drawing.ports.get(other).filter(|other| !other.name.is_empty()).map(|_| other)
 }
 
-/// Whether the terminals `a` and `b` are at one point of one structure, or are the same one.
+/// The terminal `port` when a command names it, else the other one of its square on the edge of a loop when one names that.
+pub(crate) fn named_of_its_square(drawing: &Drawing, port: usize) -> Option<usize> {
+    let named = |at: &usize| drawing.ports.get(*at).is_some_and(|found| !found.name.is_empty());
+    Some(port).filter(named).or_else(|| drawing.ports.get(port)?.facing.filter(named))
+}
+
+/// Whether the terminals `a` and `b` are the two of one square of a loop, or are the same one.
 pub(crate) fn at_one_point(drawing: &Drawing, a: usize, b: usize) -> bool {
     a == b || facing(drawing, a) == Some(b)
 }
 
-/// Of `port` and the terminal that faces it, the one on the side of the frame where `at` is.
+/// Of `port` and the terminal on the other side of its square, the one on the side of the frame where `at` is.
 fn terminal_on_the_side_of(drawing: &Drawing, port: usize, at: Pos2) -> Option<usize> {
     let other = facing(drawing, port)?;
     let of_the_frame = |index: usize| drawing.ports.get(index).filter(|found| found.frame);
@@ -240,10 +243,10 @@ impl Wiring {
         })
     }
 
-    /// The pointer leads it to `at`, in units. Started where a structure and its frame each have a terminal, as the `↻` of a
+    /// The pointer leads it to `at`, in units. Started at a square of a loop, which has a terminal on each side, as the `↻` of a
     /// carry, the wire is that of the side the pointer is on: inside the frame, the value that the body reads or gives;
     /// outside, the terminal of the structure (notation 2.6; decision of the owner, 2026-12-19, #741). Its first bend
-    /// settles it. The terminals of the frame are on its edge, and take a drop a little past it: there, the wire stays what
+    /// settles it. The terminals of the frame are by its edge, and take a drop a little past it: there, the wire stays what
     /// it was. The terminal under the pointer is found again, at the zoom `zoom`.
     pub fn lead(&mut self, drawing: &Drawing, at: Pos2, zoom: f32, visible: &dyn Fn(Option<usize>) -> bool) {
         self.at = at;
@@ -755,9 +758,8 @@ impl Wiring {
             .iter()
             .enumerate()
             .filter(|(index, port)| visible(port.within) && Some(*index) != start)
-            .map(|(index, port)| (index, distance(port, at)))
-            .filter(|(index, distance)| *distance <= reach && self.verdicts.get(*index).is_some_and(Option::is_some))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(index, port)| self.verdicts.get(*index).is_some_and(Option::is_some) && distance(port, at) <= reach)
+            .min_by(|a, b| nearer(a.1, b.1, at))
             .map(|(index, _)| index);
         self.notch = None;
         // No terminal there: a notch on the edge of a structure stands for the value that enters by it.
@@ -1051,19 +1053,22 @@ fn taken_out(drawing: &Drawing, found: &str, chosen: Vec<&'static str>, exits: &
         .collect()
 }
 
-/// What a wire out of loops shows beside the pointer (notation 2.5): the mark of what each loop makes, `•]` for a `last`,
-/// `[•]` for a `collect` and `↻` for a carry, from the inside out.
+/// What a wire out of loops shows beside the pointer (notation 2.5): the sign of what each loop makes, as its square shows it
+/// (5.1), `⇥` for a `last`, `≡` for a `collect` and `↻` for a carry, from the inside out.
 pub(crate) fn passage_marks(through: &[&str]) -> String {
     through
         .iter()
         .map(|passage| match *passage {
-            "collect" => "[•] collect",
+            "collect" => "≡ collect",
             "carry" => "↻ carry",
-            _ => "•] last value",
+            _ => "⇥ last value",
         })
         .collect::<Vec<_>>()
         .join("  ·  ")
 }
+
+/// The signs that [`passage_marks`] writes: the font of the panels lacks one, that of the notation has them all.
+pub(crate) const SIGNS: [char; 3] = ['≡', '↻', '⇥'];
 
 /// The centre of a port, in units.
 pub(crate) fn centre(port: &Port) -> Pos2 {
@@ -1071,10 +1076,19 @@ pub(crate) fn centre(port: &Port) -> Pos2 {
 }
 
 /// How far `at` is from the terminal `port`: from its centre, or none on the `?` of a hole, which stands for it, so that a
-/// wire starts and ends there (notation 2.6, #741).
+/// wire starts and ends there (notation 2.6, #741), nor on the square that it is a terminal of ([`Port::square`]).
 pub(crate) fn distance(port: &Port, at: Pos2) -> f32 {
     let hole = port.constant.filter(|_| port.input && matches!(port.holds, Holds::Hole | Holds::Missing));
-    if hole.is_some_and(|area| crate::fields::units(area).contains(at)) { 0.0 } else { centre(port).distance(at) }
+    let on_it = hole.into_iter().chain(port.square).any(|area| crate::fields::units(area).contains(at));
+    if on_it { 0.0 } else { centre(port).distance(at) }
+}
+
+/// Which of two terminals is nearer `at`: by [`distance`], then, on the square that they share, by their centres, the one inside of
+/// the structure first on its middle.
+pub(crate) fn nearer(a: &Port, b: &Port, at: Pos2) -> std::cmp::Ordering {
+    let of = |port: &Port| (distance(port, at), centre(port).distance(at));
+    let ((a_near, a_centre), (b_near, b_centre)) = (of(a), of(b));
+    a_near.total_cmp(&b_near).then(a_centre.total_cmp(&b_centre)).then(b.frame.cmp(&a.frame))
 }
 
 /// The notches of the drawing (notation 5, "Outer values"), each with the value it lets in as its caption.
@@ -1099,11 +1113,7 @@ pub(crate) fn notch_again(old: &Drawing, new: &Drawing, start: Pos2) -> Option<P
 /// The notch within `reach` units of `at` where a value enters a structure (notation 5, "Outer values"): the terminal of
 /// that value, and the notch, which has no name and which no command wires.
 pub(crate) fn notch_near<'d>(drawing: &'d Drawing, at: Pos2, reach: f32, visible: &dyn Fn(Option<usize>) -> bool) -> Option<(usize, &'d Port)> {
-    let (notch, _) = notches(drawing)
-        .filter(|port| visible(port.within))
-        .map(|port| (port, centre(port).distance(at)))
-        .filter(|(_, distance)| *distance <= reach)
-        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let notch = notches(drawing).filter(|port| visible(port.within) && distance(port, at) <= reach).min_by(|a, b| nearer(a, b, at))?;
     // The value of that name in the body that binds it, which the notch says.
     Some((bound(drawing, notch.body, &notch.caption)?, notch))
 }
@@ -1190,7 +1200,7 @@ pub(crate) fn groups_of(drawing: &Drawing, from: usize) -> Vec<usize> {
     let Some(own) = drawing.ports.get(from).and_then(|port| port.group) else { return Vec::new() };
     // Each name of a struct is looked for once, however many structures read its fields.
     let mut structs: HashMap<(usize, &str), bool> = HashMap::new();
-    let mut notches = HashSet::new();
+    let mut inside = std::collections::BTreeSet::new();
     for notch in drawing.ports.iter().filter(|port| port.notch) {
         let of_the_value = match notch.caption.split_once('.') {
             // The notch of a field has no group: the wire outside is that of the whole struct.
@@ -1198,14 +1208,9 @@ pub(crate) fn groups_of(drawing: &Drawing, from: usize) -> Vec<usize> {
             None => notch.group == Some(own),
         };
         if of_the_value {
-            notches.insert((notch.within, (notch.x, notch.y)));
+            inside.extend(notch.leads);
         }
     }
-    let leaves_one = |group: &Group| {
-        let start = group.wire.as_ref().filter(|wire| !wire.starts).and_then(|wire| wire.readers.first()?.1.first());
-        start.is_some_and(|&start| notches.contains(&(group.within, start)))
-    };
-    let inside = drawing.groups.iter().enumerate().filter(|(_, group)| leaves_one(group)).map(|(at, _)| at);
     std::iter::once(own).chain(inside).collect()
 }
 

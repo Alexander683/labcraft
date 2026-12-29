@@ -2009,6 +2009,16 @@ fn delete_on_a_terminal_names_the_wires_of_every_name_of_its_value() {
         named.sort();
         assert_eq!(named, expected.iter().map(|wire| WireName::new(*wire)).collect::<Vec<_>>(), "{value} of\n{body}");
     }
+    // In tabs, where the arms share the place of the notch (notation 5.2), each arm that reads it counts.
+    let text = "labcraft 1\n\nuse core\n\nfn main(x: f64, on: bool) -> (y: f64) {\n    y = match on {\n        true => {\n            t = core.abs(x)\n            yield t\n        }\n        false => yield x\n    }\n}\n";
+    for tabs in [false, true] {
+        let drawn = drawing(text, &ViewState { tabs, ..ViewState::default() });
+        let (_, mut canvas) = canvas_of(&drawn);
+        canvas.port_focus = start_of(&drawn, "x");
+        let mut named = canvas.wires_of_terminal(None);
+        named.sort();
+        assert_eq!(named, ["x -> t.x", "x -> y"].map(WireName::new), "tabs: {tabs}");
+    }
 }
 
 /// Notation 2.6: Delete on a notch has nothing to remove. The `for` has the notch `s.low`, which `m` names; the wire of `m` outside, to
@@ -2489,7 +2499,7 @@ fn an_error_out_of_a_loop_is_a_carry_by_default() {
     assert_eq!(wiring::passage_marks(&["carry"]), "↻ carry");
 }
 
-/// A `last` is a terminal of its own on the inner right edge, `•]` (notation 5.1): the part it stands for is `last y`, as
+/// A `last` is a terminal of its own on the inner right edge (notation 5.1): the part it stands for is `last y`, as
 /// `structure.remove_part` names it, and the wire to it ends at the output it gives (commands.md 9.2).
 #[test]
 fn a_last_is_a_part_of_its_loop() {
@@ -2526,7 +2536,21 @@ fn a_wire_out_of_a_loop_chooses_its_passage_by_the_type_of_its_input() {
     // Alt takes the other one; the gesture makes no carry (decision of the owner, 2026-11-18).
     assert_eq!(passage("output y", true), vec!["collect"]);
     assert_eq!(passage("output z", true), vec!["last"]);
-    assert_eq!(wiring::passage_marks(&["last", "collect"]), "•] last value  ·  [•] collect");
+    assert_eq!(wiring::passage_marks(&["last", "collect"]), "⇥ last value  ·  ≡ collect");
+    // The font of the panels has no `≡`: the signs are in that of the notation, the words in that of the panels.
+    let ctx = context();
+    install_fonts(&ctx);
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    let job = crate::signed(&ctx, &wiring::passage_marks(&["last", "collect", "carry"]), 13.0, egui::Color32::BLACK, 360.0);
+    let runs: Vec<(&str, bool)> = job
+        .sections
+        .iter()
+        .map(|section| {
+            (job.text.get(section.byte_range.start.0..section.byte_range.end.0).unwrap(), section.format.font_id.family == crate::family())
+        })
+        .collect();
+    let expected = [("⇥", true), (" last value  ·  ", false), ("≡", true), (" collect  ·  ", false), ("↻", true), (" carry", false)];
+    assert_eq!(runs, expected);
     // The default of a `loop` is a `last`, and of a `for parallel` as of any `for`, a `collect`, Alt the other one.
     for (head, default, other) in [("loop {", "last", "collect"), ("for parallel v in xs {", "collect", "last")] {
         let text = format!(

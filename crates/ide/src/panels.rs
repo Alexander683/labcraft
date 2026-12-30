@@ -678,9 +678,17 @@ const TILE_MARK: f32 = 18.0;
 /// two corners; a drag places it at its default size where it is dropped.
 fn structures(ui: &mut egui::Ui, search: &str, grid: bool, theme: labcraft_editor::Theme) -> Option<StructureKind> {
     let mut taken = None;
-    let shown = StructureKind::ALL.into_iter().filter(|kind| Catalog::search(search, kind.keyword(), "").is_some());
+    let query = search.trim();
+    let mut shown: Vec<(i64, usize, StructureKind)> = StructureKind::ALL
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, kind)| Catalog::search_structure(query, kind).map(|score| (score, at, kind)))
+        .collect();
+    if !query.is_empty() {
+        shown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
     let tiles = |ui: &mut egui::Ui| {
-        for kind in shown.clone() {
+        for &(_, _, kind) in &shown {
             let word = kind.keyword();
             let sense = egui::Sense::click_and_drag();
             let response = if grid {

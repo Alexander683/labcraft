@@ -611,6 +611,8 @@ pub struct OfNode {
     /// Its name in the node (`high`): that of the parameter, for each value of one that takes several.
     pub terminal: String,
     pub input: bool,
+    /// The part of a loop that it stands for, or that its square is, as [`Port::part`] names it (`carry x`, `in x`).
+    pub part: Option<String>,
 }
 
 impl OfNode {
@@ -618,7 +620,8 @@ impl OfNode {
     fn of(drawing: &Drawing, at: usize) -> Option<OfNode> {
         let port = drawing.ports.get(at)?;
         let node = Selection { nodes: menu::named(drawing.placed.get(port.placed?)?), ..Selection::default() };
-        (!node.is_empty()).then(|| OfNode { node, terminal: port.caption.clone(), input: port.input })
+        let part = parts::terminal_of_a_part(drawing, port.placed?, at).map(|found| found.part.clone());
+        (!node.is_empty()).then(|| OfNode { node, terminal: port.caption.clone(), input: port.input, part })
     }
 }
 

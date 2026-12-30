@@ -540,7 +540,7 @@ fn structures_and_print_functions_are_found_by_familiar_words() {
     }
     // `print` puts `console.write_line` first, then `string.format`.
     let print_hits = names(&rows("print"));
-    assert_eq!(print_hits.get(0).map(String::as_str), Some("console.write_line"), "{print_hits:?}");
+    assert_eq!(print_hits.first().map(String::as_str), Some("console.write_line"), "{print_hits:?}");
     assert_eq!(print_hits.get(1).map(String::as_str), Some("string.format"), "{print_hits:?}");
 
     // Palette uses the same search for structures and functions.

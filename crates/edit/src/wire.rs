@@ -498,9 +498,12 @@ pub(crate) fn connect(
                 )
                 .of("to"));
             }
+            let outer = loop_of(loc)?;
+            edit.replaced_input_of = Some(outer.clone());
+            forget_next_label(edit, &function, loc, &outer, *carry);
             unbind_next(edit, loc, *carry)?;
             let read = read_of(edit, value.name, &fields);
-            add_next(edit, &loop_of(loc)?, *carry, read, Vec::new())?;
+            add_next(edit, &outer, *carry, read, Vec::new())?;
         }
     }
     // A `core.unitless` without a unit takes that of the wire on `x`, the one input of it that a wire reaches (#833).
@@ -1649,6 +1652,30 @@ fn from_output(edit: &Edit, function: &Function, from: &str, output: &str) -> Re
     }
     let Some(value) = bound_by_name(edit, function, output) else { return Err(no_wire()) };
     Ok(Found::Bound { output: output.to_owned(), value })
+}
+
+/// Removes an explicit `wire #<label> -> <loop>.<carry>` entry when the labelled node at `loc` stops binding `next carry`.
+pub(crate) fn forget_next_label(edit: &mut Edit, function: &Function, loc: &Loc, outer: &Loc, carry: Name) {
+    let Some(label) = scope::statement(function, loc).and_then(|statement| statement.label) else { return };
+    let Some((node, is_label)) = scope::statement(function, outer).and_then(statement_node) else { return };
+    let carry_text = edit.text(carry).to_owned();
+    let terminal = Some(crate::refs::entry_of(edit, &carry_text));
+    let Some(layout) = &mut edit.file.layout else { return };
+    let before = layout.items.len();
+    layout.items.retain(|item| {
+        !matches!(
+            &item.kind,
+            LayoutKind::Wire { from, to, .. }
+                if from.node.is_label
+                    && from.node.name == label.name
+                    && to.node.name == node
+                    && to.node.is_label == is_label
+                    && to.terminal == terminal
+        )
+    });
+    if layout.items.len() != before {
+        crate::layout::drop_empty(edit);
+    }
 }
 
 /// Removes the entries of `layout` for the wire of `value` to a node: the one that names the input, and the one that

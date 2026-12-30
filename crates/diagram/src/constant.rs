@@ -463,34 +463,71 @@ fn more(at: i64) -> Line {
     Line { texts: vec![(at, medium(), 1, vec![Run { token: "ink.muted", text: text::ELLIPSIS.to_string() }])] }
 }
 
+/// Append `piece` with `token` to `runs`, merging into the last run when the token matches.
+fn push_run(runs: &mut Vec<Run>, token: Token, piece: &str) {
+    match runs.last_mut() {
+        Some(last) if last.token == token => last.text.push_str(piece),
+        _ => runs.push(Run { token, text: piece.to_owned() }),
+    }
+}
+
 /// The lines of a text in a box `width` wide, `most` at most: each line of the text, its break drawn `↵` in the muted ink,
-/// and one that does not hold in the box goes on under itself, without that sign.
+/// and one that does not hold in the box goes on under itself, without that sign. When the text does not hold, the last
+/// line keeps what fits before `…` in the muted ink (taking the place of a trailing `↵`).
 fn text_lines(text: &str, width: i64, most: usize) -> Vec<Line> {
     let at = BAR + style::padding();
     let room = cells_in(width - at - style::padding(), medium()).max(1);
     let mut lines: Vec<(u64, Vec<Run>)> = vec![(0, Vec::new())];
+    let mut last_pieces: Vec<(u64, bool, Vec<Run>)> = Vec::new();
     let mut broken = false;
     for grapheme in text::graphemes(text) {
         let breaks = matches!(grapheme, "\n" | "\r" | "\r\n");
         let shown = text::show(grapheme, u64::MAX);
-        let full = lines.last().is_some_and(|(cells, _)| *cells > 0 && cells.saturating_add(shown.cells) > room);
+        let on_last = lines.len() == most;
+        let full = lines.last().is_some_and(|(cells, _)| (*cells > 0 || on_last) && cells.saturating_add(shown.cells) > room);
         if broken || full {
-            if lines.len() == most {
-                // What does not hold takes the last line.
-                lines.pop();
-                return lines.into_iter().map(|(cells, runs)| Line { texts: vec![(at, medium(), cells, runs)] }).chain([more(at)]).collect();
+            if on_last {
+                let mut cells = lines.last().map_or(0, |(cells, _)| *cells);
+                if last_pieces.last().is_some_and(|(_, is_break, _)| *is_break)
+                    && let Some((piece_cells, _, _)) = last_pieces.pop()
+                {
+                    cells = cells.saturating_sub(piece_cells);
+                }
+                let max_before = room.saturating_sub(1);
+                while cells > max_before
+                    && let Some((piece_cells, _, _)) = last_pieces.pop()
+                {
+                    cells = cells.saturating_sub(piece_cells);
+                }
+                let mut runs = Vec::new();
+                for (_, _, piece_runs) in last_pieces {
+                    for run in piece_runs {
+                        push_run(&mut runs, run.token, &run.text);
+                    }
+                }
+                push_run(&mut runs, "ink.muted", &text::ELLIPSIS.to_string());
+                if let Some(last) = lines.last_mut() {
+                    *last = (cells.saturating_add(1), runs);
+                }
+                return lines.into_iter().map(|(cells, runs)| Line { texts: vec![(at, medium(), cells, runs)] }).collect();
             }
             lines.push((0, Vec::new()));
+            last_pieces.clear();
         }
         broken = breaks;
+        let on_last = lines.len() == most;
         let Some((cells, runs)) = lines.last_mut() else { break };
         *cells = cells.saturating_add(shown.cells);
+        let mut piece_runs = if on_last { Vec::with_capacity(shown.runs.len()) } else { Vec::new() };
         for (ink, piece) in shown.runs {
             let token = if breaks { "ink.muted" } else { token_of(ink, "pill.text") };
-            match runs.last_mut() {
-                Some(last) if last.token == token => last.text.push_str(&piece),
-                _ => runs.push(Run { token, text: piece }),
+            push_run(runs, token, &piece);
+            if on_last {
+                push_run(&mut piece_runs, token, &piece);
             }
+        }
+        if on_last {
+            last_pieces.push((shown.cells, breaks, piece_runs));
         }
     }
     lines.into_iter().filter(|(cells, _)| *cells > 0).map(|(cells, runs)| Line { texts: vec![(at, medium(), cells, runs)] }).collect()

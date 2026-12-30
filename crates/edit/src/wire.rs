@@ -2433,7 +2433,9 @@ pub(crate) fn depends_on_itself(function: &Function, at: &Loc) -> bool {
     let Some(body) = scope::body(function, &at.body) else { return false };
     let Some(statement) = body.statements.get(at.index) else { return false };
     let inputs: HashSet<Name> = if at.body.is_empty() { function.signature.params.iter().map(|param| param.name).collect() } else { HashSet::new() };
-    let reads: HashSet<Name> = deep_reads(statement).into_iter().filter(|name| !inputs.contains(name)).collect();
+    let mut reads = HashSet::new();
+    outer_reads(statement, &mut reads);
+    reads.retain(|name| !inputs.contains(name));
     // A structure that reads what it binds itself: the source of an arm of an `events`, in it or deeper, that names one of
     // its outputs, which no operand holds (spec 6.5). The name of an input reads the input (R-2).
     let mut sources = HashSet::new();
@@ -2482,7 +2484,9 @@ fn reaches(function: &Function, body_path: &[scope::Step], starts: Vec<usize>, h
             continue;
         }
         let Some(statement) = body.statements.get(index) else { continue };
-        for name in deep_reads(statement) {
+        let mut reads = HashSet::new();
+        outer_reads(statement, &mut reads);
+        for name in reads {
             if let Some(at) = bound_by.get(&name) {
                 pending.extend(at.iter().copied().filter(|index| !seen.contains(index)));
             }
@@ -2491,13 +2495,12 @@ fn reaches(function: &Function, body_path: &[scope::Step], starts: Vec<usize>, h
     false
 }
 
-/// Every name that a statement reads, in its sub-bodies too, the labels of its `after:` and the notifiers of an `events`.
-pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
-    let mut found = Vec::new();
+/// Every name that a statement reads directly: its slots, the labels and values of its `after:`, and the notifiers of an `events`.
+fn direct_reads(statement: &Statement, found: &mut Vec<Name>) {
     let loc = Loc { body: Vec::new(), index: 0 };
     for (slot, _) in slots(statement, &loc) {
         if let Some(operand) = operand(statement, slot) {
-            names_in(operand, &mut found);
+            names_in(operand, found);
         }
     }
     if let Some(args) = args(statement) {
@@ -2505,7 +2508,7 @@ pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
             if let Arg::After { refs, .. } = arg {
                 for reference in refs {
                     match reference {
-                        OrderRef::Value(operand) => names_in(operand, &mut found),
+                        OrderRef::Value(operand) => names_in(operand, found),
                         OrderRef::Label(label) => found.push(label.name),
                     }
                 }
@@ -2516,12 +2519,39 @@ pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
     if let StatementKind::Binding { value: Rhs::Events(events), .. } = &statement.kind {
         found.extend(sources_of(events));
     }
+}
+
+/// Every name that a statement reads, in its sub-bodies too, the labels of its `after:` and the notifiers of an `events`.
+pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
+    let mut found = Vec::new();
+    direct_reads(statement, &mut found);
     for (body, _) in scope::subs(statement) {
         for inner in &body.statements {
             found.extend(deep_reads(inner));
         }
     }
     found
+}
+
+/// Every name that a statement reads from outside itself, in its sub-bodies too: a value or label bound in a sub-body,
+/// or a name bound at its head (pattern, `in`, `carry`), hides an outer one of the same name (R-3).
+fn outer_reads(statement: &Statement, found: &mut HashSet<Name>) {
+    let mut direct = Vec::new();
+    direct_reads(statement, &mut direct);
+    found.extend(direct);
+    for (sub, (body, _)) in scope::subs(statement).into_iter().enumerate() {
+        let mut inner = HashSet::new();
+        for line in &body.statements {
+            outer_reads(line, &mut inner);
+        }
+        let bound: HashSet<Name> = body
+            .statements
+            .iter()
+            .flat_map(|line| scope::targets(line).into_iter().chain(line.label.map(|label| label.name)))
+            .chain(scope::head_names(statement, sub))
+            .collect();
+        found.extend(inner.into_iter().filter(|name| !bound.contains(name)));
+    }
 }
 
 /// The names that the arms of an `events` give as their sources: a notifier, or an element of the panel.

@@ -394,7 +394,7 @@ impl Catalog {
         let mut found: Vec<(u8, i64, usize, usize, Row)> = Vec::new();
         for &kind in structures.iter().filter(|_| !query.is_empty()) {
             let word = kind.keyword();
-            if let Some(score) = score(query, word) {
+            if let Some(score) = Catalog::search_structure(query, kind) {
                 let before = self.entries.partition_point(|entry| entry.call.as_str() < word);
                 found.push((0, score, usize::MAX, 2 * before, Row::Structure(kind)));
             }
@@ -440,16 +440,65 @@ impl Catalog {
     }
 
     /// The score of `call` and its library for a search, as the list ranks them (the panel `Palette` too): None when the
-    /// query does not match. A function of [`BY_OPERATOR`] that neither finds is found by its operator, or by a word, which
-    /// ranks as a name in `core` does.
+    /// query does not match. A function of [`BY_OPERATOR`] is also found by its operator or words, and one of [`BY_WORD`]
+    /// by familiar words from other languages (notation 2.6).
     pub fn search(query: &str, call: &str, library: &str) -> Option<i64> {
-        [score(query, call), score(query, library)].into_iter().flatten().max().or_else(|| {
+        let query = query.trim();
+        let exact = (!query.is_empty() && call.eq_ignore_ascii_case(query)).then(|| score(query, call).map(|s| s + EXACT_BONUS)).flatten();
+        let direct = [exact, score(query, call), score(query, library)].into_iter().flatten().max();
+        let alias = BY_WORD.iter().filter(|(named, ..)| *named == call).filter_map(|&(_, word, rank)| word_score(query, word, rank)).max();
+        direct.into_iter().chain(alias).max().or_else(|| {
             let (_, operator, words) = BY_OPERATOR.iter().find(|(named, ..)| *named == call)?;
             let by_word = words.iter().filter_map(|word| score(query, &format!("core.{word}")));
             score(query, operator).into_iter().chain(by_word).max()
         })
     }
+
+    /// The score of a structure for a search, in quick insertion and in the panel `Palette`: by its own keyword or by a
+    /// familiar word from [`STRUCTURE_WORDS`] (notation 2.6).
+    pub fn search_structure(query: &str, kind: StructureKind) -> Option<i64> {
+        let query = query.trim();
+        let keyword = kind.keyword();
+        let exact = (!query.is_empty() && keyword.eq_ignore_ascii_case(query)).then(|| score(query, keyword).map(|s| s + EXACT_BONUS)).flatten();
+        let direct = [exact, score(query, keyword)].into_iter().flatten().max();
+        let alias = STRUCTURE_WORDS.iter().filter(|(other, _)| *other == kind).filter_map(|&(_, word)| word_score(query, word, 0)).max();
+        direct.into_iter().chain(alias).max()
+    }
 }
+
+/// Extra score for an exact name/keyword match over whole-word alias matches, and for whole-word alias matches over fuzzy
+/// subsequence matches.
+const EXACT_BONUS: i64 = 64;
+const WORD_BONUS: i64 = 32;
+
+/// Score `query` against an alias `word`: typing the whole word puts its target ahead of fuzzy matches (ordered by `rank`,
+/// `0` first) while staying behind a project function of that exact name.
+fn word_score(query: &str, word: &str, rank: i64) -> Option<i64> {
+    if query.is_empty() {
+        return None;
+    }
+    if word.eq_ignore_ascii_case(query) {
+        return score(query, word).map(|s| s + WORD_BONUS - rank * 8);
+    }
+    score(query, &format!("core.{word}")).map(|s| s - rank * 8)
+}
+
+/// Words from other languages that find a function in quick insertion and `Palette` (notation 2.6): `(call, word, rank)`,
+/// lower `rank` shown first when one word names several functions.
+const BY_WORD: [(&str, &str, i64); 4] =
+    [("string.format", "printf", 0), ("string.format", "sprintf", 0), ("console.write_line", "print", 0), ("string.format", "print", 1)];
+
+/// Words from other languages that find a structure in quick insertion and `Palette` (notation 2.6).
+const STRUCTURE_WORDS: [(StructureKind, &str); 8] = [
+    (StructureKind::Match, "if"),
+    (StructureKind::Match, "switch"),
+    (StructureKind::Match, "case"),
+    (StructureKind::Loop, "while"),
+    (StructureKind::Loop, "repeat"),
+    (StructureKind::For, "foreach"),
+    (StructureKind::Handle, "try"),
+    (StructureKind::Handle, "catch"),
+];
 
 /// The functions of `core` that a search also finds by an operator, as other languages write it, and by words
 /// (notation 2.6).

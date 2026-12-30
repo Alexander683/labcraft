@@ -530,7 +530,11 @@ and the variants that hold values (a construction), and a constant: text that re
 library. It also finds ten functions of `core` by an operator and by words: `core.add` by `+`, "add" and "plus",
 `core.sub` by `-`, "subtract" and "minus", `core.mul` by `*`, "multiply" and "times", `core.div` by `/` and "divide",
 `core.lt` by `<` and "less than", `core.le` by `<=` and "less or equal", `core.gt` by `>` and "greater than", `core.ge` by
-`>=` and "greater or equal", `core.eq` by `==` and "equal", `core.ne` by `!=` and "not equal". An operator typed alone puts
+`>=` and "greater or equal", `core.eq` by `==` and "equal", `core.ne` by `!=` and "not equal". It also finds structures
+and printing functions by familiar words from other languages (in `Palette` too): `match` by "if", "switch" and "case",
+`loop` by "while" and "repeat", `for` by "foreach", `handle` by "try" and "catch", `string.format` by "printf" and
+"sprintf", and `console.write_line` then `string.format` by "print"; typing the whole word puts what it names first,
+behind a function of the project of that exact name. An operator typed alone puts
 its function first; text that reads as a constant (`-5`) is still a constant.
 The order is deterministic and works offline: first what takes the type (when a wire filters), among those first the ones whose first required input takes it, then what this user inserted most recently, then the alphabet.
 The recent insertions are kept on the machine of the user; no model ranks the list and nothing asks the network. The filter is the predicate of `wire.connect`, so the list never offers what the drop would refuse.

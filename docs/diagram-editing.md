@@ -228,9 +228,14 @@ list of diagnostics. The shape of a mark doubles its color (principle
   A constant written there has its box in the same place (#741).
 - **A broken wire** (`LC3001`, written with "accept it"): in `mark.invalid`, stopped short of the terminal as a unit
   error is ([4.2](visual-notation.md)), with the disc of an error on it. An export draws it whole, as [4.2](visual-notation.md) says.
-- **A diagnostic on a node**: a mark on the top-right corner of its body, a disc of 14 in `mark.invalid` with a white
-  `!` for an error, a triangle of 16 in `mark.warning` with a white `!` for a warning (`LC4101`, an `err` wired nowhere).
-  The top-left corner is the pin's.
+- **A diagnostic on a node**: a mark on the top-right corner of its body, a disc of 14 in `mark.invalid` with a `!` in `badge.text`
+  for an error, a triangle of 16 in `mark.warning` with a white `!` for a warning (`LC4101`, an `err` wired nowhere).
+  The top-left corner is the pin's. The disc stands higher, or further right, where it would cover a terminal, the label or the name of
+  the node. On the canvas, it is never smaller than 10 points of the screen *(proposed)*, so that it is seen at any zoom.
+- **An error in an arm in tabs** ([5.2](visual-notation.md)), at any depth: the disc is on the tab of that arm too, whichever arm is shown. On a
+  selector, it is on the title while an arm that is not shown holds an error, and in the list on the line of each arm that holds one.
+- **A node just added** nearly always has empty inputs: its disc, and the one that it would give a tab, wait until the user leaves the node,
+  by selecting something else or adding another node. Its `?` are there at once. Only the canvas waits: an export has every disc.
 
 **Inserting, fixing, branching.**
 

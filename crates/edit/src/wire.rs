@@ -2433,9 +2433,9 @@ pub(crate) fn depends_on_itself(function: &Function, at: &Loc) -> bool {
     let Some(body) = scope::body(function, &at.body) else { return false };
     let Some(statement) = body.statements.get(at.index) else { return false };
     let inputs: HashSet<Name> = if at.body.is_empty() { function.signature.params.iter().map(|param| param.name).collect() } else { HashSet::new() };
-    let mut reads = HashSet::new();
+    let mut reads = Reads::default();
     outer_reads(statement, &mut reads);
-    reads.retain(|name| !inputs.contains(name));
+    reads.values.retain(|name| !inputs.contains(name));
     // A structure that reads what it binds itself: the source of an arm of an `events`, in it or deeper, that names one of
     // its outputs, which no operand holds (spec 6.5). The name of an input reads the input (R-2).
     let mut sources = HashSet::new();
@@ -2449,8 +2449,8 @@ pub(crate) fn depends_on_itself(function: &Function, at: &Loc) -> bool {
         .enumerate()
         .filter(|(index, other)| {
             *index != at.index
-                && (scope::targets(other).into_iter().any(|name| reads.contains(&name))
-                    || other.label.is_some_and(|label| reads.contains(&label.name)))
+                && (scope::targets(other).into_iter().any(|name| reads.values.contains(&name))
+                    || other.label.is_some_and(|label| reads.labels.contains(&label.name)))
         })
         .map(|(index, _)| index)
         .collect();
@@ -2465,13 +2465,14 @@ fn reaches(function: &Function, body_path: &[scope::Step], starts: Vec<usize>, h
     // and an output reads the input: the line `err = …` binds the output (R-2), and no line reads it.
     let inputs: HashSet<Name> =
         if body_path.is_empty() { function.signature.params.iter().map(|param| param.name).collect() } else { HashSet::new() };
-    let mut bound_by: HashMap<Name, Vec<usize>> = HashMap::new();
+    let mut values_by: HashMap<Name, Vec<usize>> = HashMap::new();
+    let mut labels_by: HashMap<Name, Vec<usize>> = HashMap::new();
     for (index, statement) in body.statements.iter().enumerate() {
         for name in scope::targets(statement).into_iter().filter(|name| !inputs.contains(name)) {
-            bound_by.entry(name).or_default().push(index);
+            values_by.entry(name).or_default().push(index);
         }
         if let Some(label) = statement.label {
-            bound_by.entry(label.name).or_default().push(index);
+            labels_by.entry(label.name).or_default().push(index);
         }
     }
     let mut seen = HashSet::new();
@@ -2484,10 +2485,15 @@ fn reaches(function: &Function, body_path: &[scope::Step], starts: Vec<usize>, h
             continue;
         }
         let Some(statement) = body.statements.get(index) else { continue };
-        let mut reads = HashSet::new();
+        let mut reads = Reads::default();
         outer_reads(statement, &mut reads);
-        for name in reads {
-            if let Some(at) = bound_by.get(&name) {
+        for name in reads.values {
+            if let Some(at) = values_by.get(&name) {
+                pending.extend(at.iter().copied().filter(|index| !seen.contains(index)));
+            }
+        }
+        for name in reads.labels {
+            if let Some(at) = labels_by.get(&name) {
                 pending.extend(at.iter().copied().filter(|index| !seen.contains(index)));
             }
         }
@@ -2495,12 +2501,20 @@ fn reaches(function: &Function, body_path: &[scope::Step], starts: Vec<usize>, h
     false
 }
 
-/// Every name that a statement reads directly: its slots, the labels and values of its `after:`, and the notifiers of an `events`.
-fn direct_reads(statement: &Statement, found: &mut Vec<Name>) {
+/// Values and labels a statement reads from outside itself.
+#[derive(Default)]
+struct Reads {
+    values: HashSet<Name>,
+    labels: HashSet<Name>,
+}
+
+/// Every name that a statement reads, in its sub-bodies too, the labels of its `after:` and the notifiers of an `events`.
+pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
+    let mut found = Vec::new();
     let loc = Loc { body: Vec::new(), index: 0 };
     for (slot, _) in slots(statement, &loc) {
         if let Some(operand) = operand(statement, slot) {
-            names_in(operand, found);
+            names_in(operand, &mut found);
         }
     }
     if let Some(args) = args(statement) {
@@ -2508,7 +2522,7 @@ fn direct_reads(statement: &Statement, found: &mut Vec<Name>) {
             if let Arg::After { refs, .. } = arg {
                 for reference in refs {
                     match reference {
-                        OrderRef::Value(operand) => names_in(operand, found),
+                        OrderRef::Value(operand) => names_in(operand, &mut found),
                         OrderRef::Label(label) => found.push(label.name),
                     }
                 }
@@ -2519,12 +2533,6 @@ fn direct_reads(statement: &Statement, found: &mut Vec<Name>) {
     if let StatementKind::Binding { value: Rhs::Events(events), .. } = &statement.kind {
         found.extend(sources_of(events));
     }
-}
-
-/// Every name that a statement reads, in its sub-bodies too, the labels of its `after:` and the notifiers of an `events`.
-pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
-    let mut found = Vec::new();
-    direct_reads(statement, &mut found);
     for (body, _) in scope::subs(statement) {
         for inner in &body.statements {
             found.extend(deep_reads(inner));
@@ -2533,24 +2541,52 @@ pub(crate) fn deep_reads(statement: &Statement) -> Vec<Name> {
     found
 }
 
-/// Every name that a statement reads from outside itself, in its sub-bodies too: a value or label bound in a sub-body,
-/// or a name bound at its head (pattern, `in`, `carry`), hides an outer one of the same name (R-3).
-fn outer_reads(statement: &Statement, found: &mut HashSet<Name>) {
-    let mut direct = Vec::new();
-    direct_reads(statement, &mut direct);
-    found.extend(direct);
-    for (sub, (body, _)) in scope::subs(statement).into_iter().enumerate() {
-        let mut inner = HashSet::new();
+/// Every value and label that a statement reads from outside itself, in its sub-bodies too: a value bound in a sub-body
+/// or at its head (pattern, `in`, `carry`) hides an outer value of the same name (R-3), and a label hides only a label.
+fn outer_reads(statement: &Statement, found: &mut Reads) {
+    let subs = scope::subs(statement);
+    let mut in_sub: Vec<Vec<Name>> = vec![Vec::new(); subs.len()];
+    let mut outer_slots = Vec::new();
+    let loc = Loc { body: Vec::new(), index: 0 };
+    for (slot, path) in slots(statement, &loc) {
+        let Some(operand) = operand(statement, slot) else { continue };
+        match path.last().and_then(|step| in_sub.get_mut(step.sub)) {
+            Some(bucket) => names_in(operand, bucket),
+            None => names_in(operand, &mut outer_slots),
+        }
+    }
+    found.values.extend(outer_slots);
+    if let Some(args) = args(statement) {
+        for arg in args {
+            if let Arg::After { refs, .. } = arg {
+                for reference in refs {
+                    match reference {
+                        OrderRef::Value(operand) => {
+                            let mut names = Vec::new();
+                            names_in(operand, &mut names);
+                            found.values.extend(names);
+                        }
+                        OrderRef::Label(label) => {
+                            found.labels.insert(label.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let StatementKind::Binding { value: Rhs::Events(events), .. } = &statement.kind {
+        found.values.extend(sources_of(events));
+    }
+    for (sub, ((body, _), slot_reads)) in subs.into_iter().zip(in_sub).enumerate() {
+        let mut inner = Reads::default();
+        inner.values.extend(slot_reads);
         for line in &body.statements {
             outer_reads(line, &mut inner);
         }
-        let bound: HashSet<Name> = body
-            .statements
-            .iter()
-            .flat_map(|line| scope::targets(line).into_iter().chain(line.label.map(|label| label.name)))
-            .chain(scope::head_names(statement, sub))
-            .collect();
-        found.extend(inner.into_iter().filter(|name| !bound.contains(name)));
+        let bound_values: HashSet<Name> = body.statements.iter().flat_map(scope::targets).chain(scope::head_names(statement, sub)).collect();
+        let bound_labels: HashSet<Name> = body.statements.iter().filter_map(|line| line.label.map(|label| label.name)).collect();
+        found.values.extend(inner.values.into_iter().filter(|name| !bound_values.contains(name)));
+        found.labels.extend(inner.labels.into_iter().filter(|name| !bound_labels.contains(name)));
     }
 }
 

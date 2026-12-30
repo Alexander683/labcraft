@@ -1087,6 +1087,70 @@ fn f(raw: f64, xs: array<f64>) -> (y: f64, z: f64) {
     let head_op =
         Op::WireConnect { file: FILE.into(), from: "y".into(), to: "c.x".into(), arm: None, replace: true, accept_mismatch: false, through: None };
     run(&head_before, head_op).unwrap_or_else(|error| panic!("head-bound: {error:?}"));
+
+    // An arm that yields a name bound by a line of the arm reads the arm's binding, not the outer line of the same name.
+    let yield_local_before = file_of(
+        "\
+use core
+
+fn f(raw: f64, ok: bool) -> (y: f64, z: f64) {
+    c = core.abs(raw)
+    a = core.abs(c)
+    y = match ok {
+        true => {
+            a = core.abs(raw)
+            yield a
+        }
+        false => yield raw
+    }
+    z = core.abs(a)
+}
+",
+    );
+    let yield_local_op =
+        Op::WireConnect { file: FILE.into(), from: "y".into(), to: "c.x".into(), arm: None, replace: true, accept_mismatch: false, through: None };
+    run(&yield_local_before, yield_local_op).unwrap_or_else(|error| panic!("yield-local: {error:?}"));
+
+    // An arm that yields a name bound by its pattern (`err(e) => yield e`) also hides an outer value `e`.
+    let yield_pattern_before = file_of(
+        "\
+use queue
+
+fn f(err_in: error, r: result<f64, error>) -> (y: error, z: error) {
+    _, c = queue.new(1, err_in)
+    e = c
+    y = handle r {
+        ok(v) => yield none
+        err(e) => yield e
+    }
+    z = e
+}
+",
+    );
+    let yield_pattern_op =
+        Op::WireConnect { file: FILE.into(), from: "y".into(), to: "c.err".into(), arm: None, replace: true, accept_mismatch: false, through: None };
+    run(&yield_pattern_before, yield_pattern_op).unwrap_or_else(|error| panic!("yield-pattern: {error:?}"));
+
+    // A label `#a` inside an arm hides only a label, never the outer value `a`: wiring `y` back into `c.x` is a real cycle.
+    let label_cycle_before = "\
+use core
+
+fn f(raw: f64, ok: bool) -> (y: f64, z: f64) {
+    c = core.abs(raw)
+    a = core.abs(c)
+    y = match ok {
+        true => {
+            #a: b = core.abs(a)
+            yield b
+        }
+        false => yield raw
+    }
+    z = core.abs(a)
+}
+";
+    let label_cycle_op =
+        Op::WireConnect { file: FILE.into(), from: "y".into(), to: "c.x".into(), arm: None, replace: true, accept_mismatch: false, through: None };
+    refused(label_cycle_before, label_cycle_op, "wire.cycle");
 }
 
 #[test]

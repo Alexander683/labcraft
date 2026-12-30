@@ -884,8 +884,10 @@ written on a terminal, named ([3.1](visual-notation.md)), the default of an inpu
   line, where the third would cover its last character. Its left edge, 4 wide, changes its width alone: the right edge
   stays, and with it the wire that leaves it; an array has it once enlarged. The pointer is a diagonal
   arrow on the corner, a horizontal one on the edge, which is lit. So enlarged, it
-  reads whole, a line break drawn `↵`, an array one element per line, with a scroll bar in the editor for what does not
-  hold and a last line `…` in an export; 256 lines at most, however high the box, the last one `…`. That scroll bar, on
+  reads whole, a line break drawn `↵`; when a text does not hold, its last line keeps what fits and ends with `…` in
+  the muted ink (taking the place of a trailing `↵`, or `…` alone when only one cell fits). An array shows one element
+  per line, with a scroll bar in the editor for what does not hold and a last line `…` in an export; 256 lines at most,
+  however high the box, the last one `…` for an array (or ending with `…` for a text). That scroll bar, on
   the right inside the box, 3 wide, from 2 below its top to 12 above its bottom, clear of the corner, which a press
   takes first (to 2 above it in a box less than 48 high, the strokes over it), shows whenever
   elements do not hold, except in a box that already shows its 256 lines. It takes the place of the `…` and uses the ink

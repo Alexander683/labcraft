@@ -762,10 +762,9 @@ fn touched(edit: &Edit, judge: &dyn Judge) -> Result<(Vec<Entry>, Option<Vec<Wir
             .entry((Rc::as_ptr(&inputs), written.clone()))
             .or_insert_with(|| Rc::from(inputs.named(written.as_ref(), &reached.names).into_owned()))
             .clone();
-        let lost_endpoint = (edit.replaced_input_of.as_ref() == Some(*loc))
-            .then(|| replaced_reads.as_ref().is_some_and(|(_, now)| edit.names.find(value).is_none_or(|name| !now.contains(&name))));
-        let lost_read = lost_endpoint == Some(true)
-            && replaced_reads.as_ref().is_some_and(|(was, _)| before.names.find(old_value).is_some_and(|name| was.contains(&name)));
+        let lost_endpoint =
+            (edit.replaced_input_of.as_ref() == Some(*loc)).then(|| replaced_reads.as_ref().is_some_and(|(_, now)| !now.contains(edit, value)));
+        let lost_read = lost_endpoint == Some(true) && replaced_reads.as_ref().is_some_and(|(was, _)| was.contains(&before, old_value));
         touched.push(Entry {
             id: *id,
             value: (old_value.clone(), value.clone()),
@@ -842,11 +841,11 @@ pub(crate) fn routes(edit: &mut Edit, judge: &dyn Judge, renamed: &[Renamed]) ->
     }
     let mut copied = edit.points_copied;
     // A text that is not drawn shows no wire: what its nodes read tells which are left.
-    let mut read: HashMap<Rc<Loc>, HashSet<Name>> = HashMap::new();
+    let mut read: HashMap<Rc<Loc>, reads::Reads> = HashMap::new();
     let mut is_read = |entry: &Entry| {
         drawn.is_empty() && {
             let read = read.entry(Rc::clone(&entry.node)).or_insert_with(|| reads::of(&*edit, judge, function, &index, &entry.node));
-            edit.names.find(&entry.value.1).is_some_and(|name| read.contains(&name))
+            read.contains(edit, &entry.value.1)
         }
     };
     let mut to: HashMap<Id, Vec<Option<String>>> = HashMap::new();

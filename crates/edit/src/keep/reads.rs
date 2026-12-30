@@ -2,19 +2,35 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use labcraft_graph::{Function, Operand, Rhs, StatementKind};
+use labcraft_graph::{Arg, Function, Operand, OrderRef, Rhs, StatementKind, Target};
 use labcraft_types::Name;
 
 use crate::Judge;
 use crate::bindings::{Bindings, statement_reads};
 use crate::fragment::Index;
 use crate::model::Edit;
+use crate::places::args;
+use crate::refs::NodeName;
 use crate::scope::{self, BodyPath, Bound, Loc, Step, Value};
+
+/// The values and labels whose wires reach a destination node.
+pub(super) struct Reads {
+    values: HashSet<Name>,
+    labels: HashSet<Name>,
+}
+
+impl Reads {
+    pub(super) fn contains(&self, edit: &Edit, text: &str) -> bool {
+        let node = NodeName::parse(text);
+        let Some(name) = edit.names.find(&node.text) else { return false };
+        if node.is_label { self.labels.contains(&name) } else { self.values.contains(&name) }
+    }
+}
 
 /// All names of the wires reaching a destination with the layout name of `node`. The index in `values` identifies
 /// a binding: a second name in an arm can hide one of the same spelling in the outer body. Layout can name either
 /// end of a chain of aliases.
-pub(super) fn of(edit: &Edit, judge: &dyn Judge, function: &Function, index: &Index, node: &Loc) -> HashSet<Name> {
+pub(super) fn of(edit: &Edit, judge: &dyn Judge, function: &Function, index: &Index, node: &Loc) -> Reads {
     let name_of = |at: &Loc| scope::statement(function, at).and_then(crate::wire::statement_node);
     let name = name_of(node);
     let nodes = name.and_then(|(name, label)| index.get(&(label, name))).map(Vec::as_slice).unwrap_or(std::slice::from_ref(node));
@@ -26,6 +42,7 @@ pub(super) fn of(edit: &Edit, judge: &dyn Judge, function: &Function, index: &In
     let wires = bindings.wires(function);
 
     let mut found = HashSet::new();
+    let mut labels = HashSet::new();
     // The wires read: an entry can name a wire by each of its names.
     let mut reached: HashSet<usize> = HashSet::new();
     for (depth, loc) in scope::all(function).into_iter().filter_map(|loc| Some((enclosing(&destinations, &loc)?, loc))) {
@@ -45,6 +62,23 @@ pub(super) fn of(edit: &Edit, judge: &dyn Judge, function: &Function, index: &In
                 found.insert(read.name);
             }
         }
+        if at_node {
+            for arg in args(statement).into_iter().flatten() {
+                if let Arg::After { refs, .. } = arg {
+                    labels.extend(refs.iter().filter_map(|reference| match reference {
+                        OrderRef::Label(label) => Some(label.name),
+                        OrderRef::Value(_) => None,
+                    }));
+                }
+            }
+        }
+        if child
+            && let (Some(label), StatementKind::Binding { targets, value }) = (statement.label, &statement.kind)
+            && !matches!(value, Rhs::Operand(_))
+            && targets.iter().any(|target| matches!(target, Target::Next(..)))
+        {
+            labels.insert(label.name);
+        }
     }
     // A notch that `layout` places is reached whether or not something inside reads its value (spec 11).
     for notch in crate::notches::readers(edit, function) {
@@ -57,7 +91,7 @@ pub(super) fn of(edit: &Edit, judge: &dyn Judge, function: &Function, index: &In
     }
     let of_a_wire_read = |id: usize| wires.get(&id).is_some_and(|wire| reached.contains(wire));
     found.extend(bindings.values.iter().enumerate().filter(|(id, _)| of_a_wire_read(*id)).map(|(_, value)| value.name));
-    found
+    Reads { values: found, labels }
 }
 
 /// The depth of the nearest destination containing this statement, including the statement itself.

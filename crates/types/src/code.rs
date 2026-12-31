@@ -68,6 +68,7 @@ codes! {
     Lc0108 = "LC0108" Error,
     Lc0109 = "LC0109" Error,
     Lc0110 = "LC0110" Warning,
+    Lc0111 = "LC0111" Warning,
     Lc0112 = "LC0112" Warning,
     Lc1001 = "LC1001" Error,
     Lc1002 = "LC1002" Error,
@@ -101,6 +102,8 @@ codes! {
     Lc2024 = "LC2024" Error,
     Lc2025 = "LC2025" Error,
     Lc2026 = "LC2026" Error,
+    Lc2027 = "LC2027" Error,
+    Lc2028 = "LC2028" Warning,
     Lc2101 = "LC2101" Error,
     Lc2102 = "LC2102" Error,
     Lc2103 = "LC2103" Error,
@@ -202,7 +205,8 @@ impl Code {
     }
 
     /// An error of this code in its file keeps a function from being drawn (`docs/cli.md`, 7.1): its file does not read
-    /// (`LC00`, `LC01`, `LC10`), two of its names conflict (`LC2012` to `LC2025`), or it has a cycle (`LC4001`). A name that is not known
+    /// (`LC00`, `LC01`, `LC10`), two of its names conflict (`LC2012` to `LC2025`), one is private to another library (`LC2027`), or it
+    /// has a cycle (`LC4001`). A name that is not known
     /// (`LC2001` to `LC2011`) is drawn as the text writes it, with its mark (notation 3.4).
     pub fn keeps_from_drawing(self) -> bool {
         let text = self.as_str();

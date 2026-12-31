@@ -23,6 +23,7 @@ use crate::resolved::Resolved;
 use crate::{Libraries, Origin};
 
 mod body;
+mod private;
 
 pub use self::body::{
     Align, Format, ICON_GRIDS, ICON_STROKE, ICON_WIDTHS, MAX_ICON_SHAPES, PathSegment, Piece, icon_box, icon_grid, icon_refused, icon_width,
@@ -65,6 +66,8 @@ pub struct DeclaredLibrary {
     /// The functions written in LabCraft that hold the resources they receive for their whole body (8.1, 0.5.0).
     pub atomic: Vec<Name>,
     pub resources: Vec<Name>,
+    /// The names that only the files directly in its folder can write (spec 4.4), whether or not it declares them.
+    pub private: HashSet<Name>,
     pub categories: Vec<String>,
     /// What the `[mask]` of its manifest says (spec 11.3).
     pub mask: crate::mask::Mask,
@@ -78,6 +81,13 @@ pub struct DeclaredLibrary {
     pub broken_names: Broken,
     /// How each `struct` and `enum` that it declares spells the units of what it holds, where that says more than the units (3.3).
     pub spellings: HashMap<TyId, Arc<Spelling>>,
+}
+
+impl DeclaredLibrary {
+    /// Whether it keeps `name` for itself: the files of the library `from` cannot name it (spec 4.4).
+    pub fn hides(&self, name: Name, from: Option<LibraryId>) -> bool {
+        from != Some(self.id) && self.private.contains(&name)
+    }
 }
 
 /// Where a library of another folder comes from, for a message that says which one was read.
@@ -333,6 +343,8 @@ struct Pass<'a> {
     order: Vec<usize>,
     /// The members of a cycle, until they join `order`.
     in_cycles: Vec<usize>,
+    /// What each library keeps for itself (spec 4.4), with its place in the list of its manifest.
+    private: Vec<HashMap<Name, Span>>,
     /// `None` until it is resolved, or if a bug stopped it.
     resolved: Vec<Option<DeclaredType>>,
     /// How a type spells its units (`DeclaredLibrary::spellings`): of an alias, by its index in `types`, for what names it; of a type of its
@@ -391,6 +403,10 @@ pub(crate) fn declare(
     // Each library has its own limit, so the table only keeps the ceiling that a stack is sized from.
     let mut table = TypeTable::new(MAX_NESTING);
     let ids: Vec<LibraryId> = loaded.iter().map(|library| table.add_library(names.intern(library.names_itself()))).collect();
+    let private = private::lists(loaded, names);
+    for (id, list) in ids.iter().zip(&private) {
+        list.keys().for_each(|name| table.keep_private(*id, *name));
+    }
     let primitives = Primitives::new(names);
     let mut pass = Pass {
         loaded: &*loaded,
@@ -412,6 +428,7 @@ pub(crate) fn declare(
         depths: Vec::new(),
         order: Vec::new(),
         in_cycles: Vec::new(),
+        private,
         resolved: Vec::new(),
         alias_spellings: HashMap::new(),
         own_spellings: HashMap::new(),
@@ -435,6 +452,7 @@ pub(crate) fn declare(
     pass.measure();
     pass.resolve_types();
     let mut declared = pass.declare_all();
+    pass.judge_private(&declared);
     let resolved = pass.check_bodies(&declared, &primitives);
     let Pass { table, reports, cut_short, bodies, atomic_refused, .. } = pass;
     for library in atomic_refused {
@@ -1226,6 +1244,7 @@ impl<'a> Pass<'a> {
             always,
             atomic,
             resources,
+            private: self.private.get(library).map(|list| list.keys().copied().collect()).unwrap_or_default(),
             categories: source.manifest.categories.iter().map(|category| normalize(category).into_owned()).collect(),
             mask: source.manifest.mask.clone(),
             atomic_refused: false,
@@ -1643,6 +1662,12 @@ impl<'a> Pass<'a> {
                 self.resolve_base(base, named, scope)
             }
             Lookup::Declared(index) => {
+                if let Some(info) = self.types.get(index).filter(|_| !named.path.rest.is_empty())
+                    && let Some((message, related)) = self.kept_private(info.library, info.decl.name, scope, &named.path)
+                    && !self.only_counted(scope, Code::Lc2027, named.path.id)
+                {
+                    self.error_with(scope, Code::Lc2027, message, named.path.id, related, Vec::new());
+                }
                 let generic = self.types.get(index).is_some_and(|info| !info.decl.generics.is_empty());
                 if !args.is_empty() && !generic {
                     self.error(scope, Code::Lc3019, format!("`{}` takes no type argument", text()), id);
@@ -1699,7 +1724,9 @@ impl<'a> Pass<'a> {
                     return Vec::new();
                 };
                 let query = names.resolve(*last);
-                let candidates = declared.keys().map(|name| names.resolve(*name));
+                // Not what the library keeps for itself (4.4).
+                let kept = self.private.get(*target).filter(|_| *target != scope.library);
+                let candidates = declared.keys().filter(|name| !kept.is_some_and(|list| list.contains_key(name))).map(|name| names.resolve(*name));
                 nearest_name(query, candidates, declared.len(), self.nearest_budget).map(|near| format!("{library_name}.{near}"))
             }
         };

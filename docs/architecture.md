@@ -79,6 +79,8 @@ What everything needs, with no knowledge of files.
   `a2 = [a1]`… cannot make a deep structure to drop, compare or print, and depth has a limit (`LC1006`).
   A type with `Ty::Error` anywhere inside matches everything, so that one error gives one diagnostic
   (cli.md, section 3). `TypeTable::matches` takes constant time, whatever the size of the types.
+  So does `TypeTable::private_in`, the private type (spec 4.4) that a library could not write in a type: `check` says what
+  each library keeps with `keep_private` before it interns any type.
   A named type is identified by a `LibraryId` that `check` makes and by its name, since two libraries
   can bear one name, and it is written from where it is seen: `Verdict`, `visa.Session`.
 - `Diagnostic`, `Span`, `Code`, `Severity`, `Report`: the schema of cli.md, section 4, with `serde`.
@@ -605,7 +607,7 @@ pub struct Reach { functions: Vec<u32>, types: Vec<u32>, unresolved: Vec<Unresol
   whose warnings `Reach::refuses` counts as those of the folder, by the name the file is shown with. When
   `Checked::bodies` lists fewer diagnostics than it counts, those of a reached file may be among the ones it left out:
   the run is refused all the same, by the counts.
-- **What the manifests say**, normalized and in their order, in each `DeclaredLibrary`: `always`, `atomic` (spec 8.1), `resources`, `categories`; and `file`
+- **What the manifests say**, normalized and in their order, in each `DeclaredLibrary`: `always`, `atomic` (spec 8.1), `resources`, `private` (spec 4.4), `categories`; and `file`
   for each function, `type_files` for each type, by index in `Checked::files`. The **defaults** of inputs are the
   operands of the signatures, typed in `Resolved`; those of outputs are the defaults of their types (spec 7.2).
 - **The table of primitive signatures** is public (`check::primitives`), with the value of each default: `none`, `0`,

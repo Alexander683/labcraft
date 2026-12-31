@@ -112,6 +112,8 @@ pub struct Seldom {
     /// For the input of a structure where an outer value enters, and for the terminal inside of such a notch: the name by which it enters, which names its notch in `layout` (spec 11),
     /// when that is not the one it shows: `m` for `m = k`, which shows `k`.
     pub enters_as: Option<String>,
+    /// For an input of the function: whether it is variadic, which a call may give no value and which takes no default (spec 5.4).
+    pub variadic: bool,
 }
 
 impl labcraft_check::places::Slot for Terminal {
@@ -306,6 +308,7 @@ impl Terminal {
             unread: false,
             bound_in: None,
             enters_as: None,
+            variadic: false,
         };
         self.seldom.as_deref().unwrap_or(&NONE)
     }
@@ -318,6 +321,10 @@ impl Terminal {
         if literal.is_some() || self.seldom.is_some() {
             self.seldom_mut().literal = literal;
         }
+    }
+
+    fn set_variadic(&mut self) {
+        self.seldom_mut().variadic = true;
     }
 
     fn set_in_parts(&mut self, values: Vec<String>) {
@@ -424,7 +431,7 @@ pub enum Edge {
 /// The body that a terminal of a frame is of, by what its edge draws there (notation 5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Within {
-    /// The function: its terminals are on its edge.
+    /// The function: its inputs and its outputs have a square on its edge.
     #[default]
     Function,
     /// A loop: what crosses its edge has a square on it.
@@ -462,14 +469,20 @@ impl FrameTerminal {
         FrameTerminal { terminal, edge, start: None, wired: 0, bound: None, shows: None, line: 0, within: Within::Function }
     }
 
-    /// Whether a value crosses the edge of its frame there, by a square with a terminal on each side (notation 5). In an arm,
+    /// Whether a value crosses the edge of its frame there, by a square with a terminal inside (notation 2, 5). In an arm,
     /// none does: the square is on the edge of its structure.
     pub fn crosses(&self) -> bool {
         match self.edge {
-            Edge::Register | Edge::In | Edge::Range | Edge::Collect | Edge::Last => true,
+            Edge::Input | Edge::Output | Edge::Register | Edge::In | Edge::Range | Edge::Collect | Edge::Last => true,
             Edge::Notch => !matches!(self.within, Within::Arm { .. }),
-            Edge::Input | Edge::Output | Edge::Element | Edge::Bound | Edge::Until | Edge::Yield => false,
+            Edge::Element | Edge::Bound | Edge::Until | Edge::Yield => false,
         }
+    }
+
+    /// Whether it is an input of the function that a call must give: it has no default, and is neither an element parameter nor
+    /// variadic. A `?` in grey stands where its default would (notation 2).
+    pub fn is_required(&self) -> bool {
+        self.edge == Edge::Input && self.terminal.constant.is_none() && !self.terminal.seldom().variadic
     }
 
     /// Where it stands on the edge at `edge`, the right one when `right`: there, or inside of its square.

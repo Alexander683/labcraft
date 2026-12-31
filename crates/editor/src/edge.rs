@@ -92,7 +92,9 @@ impl Sliding {
             .filter_map(|(_, other)| frame_height(drawing, other))
             .collect();
         let start = frame_height(drawing, found)?;
-        let (x, origin) = (found.x as f32 / 100.0, origin as f32 / 100.0);
+        // On the edge, the middle of its square; an element parameter has none and is on the edge itself.
+        let x = found.square.map_or(found.x as f32 / 100.0, |area| crate::fields::units(area).center().x);
+        let origin = origin as f32 / 100.0;
         Some(Sliding { port, terminal, notch: None, state, x, origin, from, start, others, y: start })
     }
 

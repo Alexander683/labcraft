@@ -383,7 +383,12 @@ pub(crate) fn hit(drawing: &Drawing, index: &Index, groups: &[usize], at: Pos2, 
         .enumerate()
         .filter(|(_, hint)| hint.selects.is_some() && visible(hint.within))
         .find(|(_, hint)| hint_rect(hint).contains(at))
-        .map(|(at_hint, _)| Hit::Terminal(at_hint));
+        .map(|(at_hint, _)| Hit::Terminal(at_hint))
+        // What stands outside of the function for an input is that input.
+        .or_else(|| {
+            crate::signature::default_under(drawing, at)
+                .and_then(|(port, _)| index.terminal(&crate::signature::frame_terminal(drawing.ports.get(port)?)?))
+        });
     if terminal.is_some() {
         return terminal;
     }
@@ -396,6 +401,12 @@ pub(crate) fn hit(drawing: &Drawing, index: &Index, groups: &[usize], at: Pos2, 
         return Some(Hit::Wire(group));
     }
     node.map(Hit::Node)
+}
+
+/// The terminal of the frame of the function that the tooltip `hint` is of, by its index in [`Drawing::ports`].
+pub(crate) fn port_of(drawing: &Drawing, hint: usize) -> Option<usize> {
+    let name = drawing.hints.get(hint)?.selects.as_deref()?;
+    drawing.ports.iter().position(|port| crate::signature::frame_terminal(port).as_deref() == Some(name))
 }
 
 /// The node under a point, for a click and for the hover alike (architecture 12.4: one box): the innermost one, drawn

@@ -22,6 +22,7 @@ mod corners;
 mod discs;
 mod edge_scroll;
 mod events;
+mod function_edge;
 mod gestures;
 mod hints;
 mod in_its_box;
@@ -673,6 +674,31 @@ fn a_large_function_opens_at_100_percent_on_its_inputs() {
         assert_eq!(canvas.viewport(), fitted.viewport());
     }
     assert!(seen.iter().all(|&seen| seen > 0), "each of the three ways to open is met: {seen:?}");
+}
+
+/// Notation 2 and 7: that view starts at the left edge of the drawing, so the defaults, which stand outside of the frame, are seen
+/// whole, and so is the `?` of an input without one.
+#[test]
+fn a_large_function_opens_with_the_defaults_of_its_inputs_in_view() {
+    let ctx = context();
+    let mut text = String::from("labcraft 1\n\nuse core\n\nfn main(gain: f64 = 1234.5, x: f64) -> (y: f64) {\n    r0 = core.mul(x, gain)\n");
+    for call in 1..40 {
+        text.push_str(&format!("    r{call} = core.neg(r{})\n", call - 1));
+    }
+    text.push_str("    y = core.neg(r39)\n}\n");
+    let drawn = drawing(&text, &ViewState::default());
+    let mut canvas = Canvas::new();
+    canvas.set_drawing(drawn.clone(), false);
+    canvas.open();
+    frame(&ctx, &mut canvas, &Shown::default(), input(0.0));
+    let (zoom, origin) = canvas.viewport();
+    assert_eq!(zoom, 1.0, "too large to be shown whole");
+    let view = egui::Rect::from_min_size(origin.to_pos2(), Vec2::new(1340.0, 560.0));
+    let edge = drawn.ports.iter().find(|port| port.placed.is_none() && port.caption == "gain").expect("the input").x;
+    let boxed = drawn.ports.iter().filter_map(|port| port.constant).find(|area| area.0 < edge).expect("its default, left of the edge");
+    let (left, top, width, height) = (boxed.0 as f32 / 100.0, boxed.1 as f32 / 100.0, boxed.2 as f32 / 100.0, boxed.3 as f32 / 100.0);
+    let boxed = egui::Rect::from_min_size(egui::pos2(left, top), Vec2::new(width, height));
+    assert!(view.contains_rect(boxed), "{boxed:?} in {view:?}");
 }
 
 /// A selection given back comes into view when nothing of it is seen, a wire alone too; else the view stays.
@@ -3757,10 +3783,13 @@ fn the_ghost_of_a_drop_from_the_palette_is_the_block_with_the_insertion_marked()
         assert!(near(&rings, expected), "a ring at {expected:?}: {rings:?}");
     }
     assert_eq!(rings.len(), 2, "{rings:?}");
+    // Not the `?` of the input of the function, which has no default, in grey.
+    let muted = Theme::Light.color("ink.muted");
+    let is_muted = |text: &egui::epaint::TextShape| text.galley.job.sections.iter().all(|section| section.format.color == muted);
     let holes: Vec<Pos2> = painted
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            Painted::Text(text) if text.galley.job.text == "?" => Some(text.pos + text.galley.size() / 2.0),
+            Painted::Text(text) if text.galley.job.text == "?" && !is_muted(text) => Some(text.pos + text.galley.size() / 2.0),
             _ => None,
         })
         .collect();
@@ -3840,7 +3869,8 @@ fn the_ghost_is_a_box_until_the_block_comes_and_the_frame_does_not_wait() {
     assert!((boxed.size() - Vec2::new(16.0, 32.0) * zoom).length() < 0.5, "{boxed:?}");
     let rings = painted.iter().filter(|clipped| matches!(&clipped.shape, Painted::Circle(circle) if circle.stroke.color == select)).count();
     assert_eq!(rings, 0);
-    assert!(!texts(&painted).iter().any(|text| text == "?"), "no hole off a wire");
+    // That of the input of the function, which has no default.
+    assert_eq!(texts(&painted).iter().filter(|text| *text == "?").count(), 1, "no hole off a wire");
     egui::DragAndDrop::clear_payload(&ctx);
 }
 

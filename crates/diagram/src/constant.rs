@@ -186,7 +186,7 @@ pub struct ConstantBox {
     pub width: i64,
     pub height: i64,
     shown: Shown,
-    /// The colour of its family (4.3), the neutral ink without the mode, `mark.invalid` for a hole.
+    /// The colour of its family (4.3), the neutral ink without the mode, `mark.invalid` for a hole, `ink.muted` for no default.
     token: Token,
     /// For an array whose elements read wires, which end at its box: how the wire that goes on from it to its terminal is drawn (notation 3.3), on
     /// the fill of the canvas until [`crate::on_ground`] gives it that of its frame.
@@ -202,6 +202,8 @@ enum Shown {
     List(Text),
     Array(Text),
     Hole(Text),
+    /// The `?` of an input of the function that has no default.
+    NoDefault(Text),
     Folded(Text),
     /// An enlarged text or array: its lines; for an array that scrolls, none, and every line it scrolls through in
     /// `rows`, which the window draws (notation 2.7, "Size").
@@ -237,6 +239,19 @@ impl ConstantBox {
     /// The box of `constant`, of the family of what it feeds: a text cut at 12 cells, the others at 8.
     pub fn of(constant: &Constant, family: Family) -> ConstantBox {
         ConstantBox::cut(constant, family, (compact_constant(), compact_constant()))
+    }
+
+    /// What stands in the place of the default of an input of the function that has none (notation 2): a `?` as that of a hole, but
+    /// in grey and its outline whole, since nothing is wrong there.
+    pub fn no_default() -> ConstantBox {
+        let text = Text::new(labcraft_graph::HOLE, compact_constant(), medium());
+        ConstantBox {
+            width: 2 * round() + text.width,
+            height: style::constant_height(),
+            shown: Shown::NoDefault(text),
+            token: "ink.muted",
+            goes_on: None,
+        }
     }
 
     /// As [`ConstantBox::of`], but a number whole, as a block in standard view and a named constant show it (notation
@@ -365,6 +380,7 @@ impl ConstantBox {
             Shown::Hole(text) => {
                 vec![rect(height / 2, outlined.dashed()), text.at(x + (width - text.width) / 2, middle, token)]
             }
+            Shown::NoDefault(text) => vec![rect(height / 2, outlined), text.at(x + (width - text.width) / 2, middle, token)],
             Shown::Folded(text) => vec![rect(style::radius(), outlined), text.at(x + padding, middle, "pill.text")],
             Shown::Lines { array, lines, .. } => {
                 let mut shapes =

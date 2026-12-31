@@ -314,6 +314,20 @@ pub(crate) fn takes_constant(drawing: &Drawing, port: &Port) -> bool {
         && (port.frame || node.holds.is_empty() || starts_a_carry(drawing, placed, port))
 }
 
+/// Whether the constant of an input can be taken away: where one can be written, and of an argument that the callee does not have, which
+/// takes no other (notation 3.4).
+pub(crate) fn gives_its_constant(drawing: &Drawing, port: &Port) -> bool {
+    matches!(port.holds, Holds::Constant(_)) && (takes_constant(drawing, port) || port.is_no_input())
+}
+
+/// What Enter and a double-click say of the constant of an argument that the callee does not have (notation 3.4), which has nothing to
+/// edit; none for another terminal.
+pub(crate) fn no_input(drawing: &Drawing, port: &Port) -> Option<String> {
+    let placed = port.placed.filter(|_| port.is_no_input() && matches!(port.holds, Holds::Constant(_)))?;
+    let node = drawing.placed.get(placed)?;
+    Some(format!("`{}` has no input `{}`: Delete takes it away", node.what, port.caption))
+}
+
 /// Whether the input `port` of the structure `placed` is the initial value of a carry: its body has that carry.
 fn starts_a_carry(drawing: &Drawing, placed: usize, port: &Port) -> bool {
     carry_started(drawing, placed, port).next().is_some()
@@ -462,12 +476,12 @@ pub(crate) fn pill_under(drawing: &Drawing, unit: Pos2, visible: &dyn Fn(Option<
     held_under(drawing, unit, &|port| matches!(opening(port), Some((true, _))) && visible(port.within) && lifts_constant(drawing, port))
 }
 
-/// As [`pill_under`], on a structure too: what a click gives the focus to.
+/// As [`pill_under`], on a structure too, and on an argument that the callee does not have: what a click gives the focus to.
 pub(crate) fn constant_under(drawing: &Drawing, unit: Pos2, visible: &dyn Fn(Option<usize>) -> bool) -> Option<(usize, Rect)> {
-    held_under(drawing, unit, &|port| matches!(opening(port), Some((true, _))) && visible(port.within))
+    boxed_under(drawing, unit, &|port| gives_its_constant(drawing, port) && matches!(opening(port), Some((true, _))) && visible(port.within))
 }
 
-/// As [`constant_under`], the box of a hole too: what a double-click and a right-click take.
+/// As [`constant_under`], the box of a hole too, of an input that takes a constant: what a double-click and a right-click take.
 pub(crate) fn box_under(drawing: &Drawing, unit: Pos2, visible: &dyn Fn(Option<usize>) -> bool) -> Option<(usize, Rect)> {
     held_under(drawing, unit, &|port| opening(port).is_some() && visible(port.within))
 }
@@ -809,6 +823,12 @@ impl Canvas {
         }
         let still = frame.offsets.is_none();
         let visible = |within: Option<usize>| frame.visible(within);
+        // An argument that the callee does not have: nothing to edit, and why (notation 3.4).
+        let lost = still.then(|| constant_under(&drawing, unit, &visible)).flatten();
+        if let Some(why) = lost.and_then(|(port, _)| no_input(&drawing, drawing.ports.get(port)?)) {
+            intents.push(Intent::Say(why));
+            return true;
+        }
         let pill = still
             .then(|| box_under(&drawing, unit, &visible).or_else(|| template_under(&drawing, unit, &visible)))
             .flatten()

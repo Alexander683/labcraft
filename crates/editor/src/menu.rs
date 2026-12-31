@@ -661,13 +661,19 @@ impl Around<'_> {
                 let key = if port.holds == Holds::Wire { Keyed::Nothing } else { Keyed::Own };
                 items.push(Item::new(Entry::Constant, Does::Constant(at)).keyed(key));
             }
-            if matches!(port.holds, Holds::Constant(_)) {
-                // On a value of a variadic parameter or an element of an array, Delete removes the value itself.
-                let key = if port.removable { Keyed::Nothing } else { Keyed::Of(Entry::Delete) };
-                let clear = Intent::ClearConstant { to: port.name.clone(), arm: fields::arm_of(port) };
-                removes.push(Item::intent(Entry::RemoveConstant, clear).keyed(key));
-            }
             detach = lifting::detached(self.drawing, at).map(|intent| Item::intent(Entry::DetachConstant, intent));
+        }
+        if fields::gives_its_constant(self.drawing, port) {
+            // On a value of a variadic parameter or an element of an array, Delete removes the value itself.
+            let key = if port.removable { Keyed::Nothing } else { Keyed::Of(Entry::Delete) };
+            let clear = Intent::ClearConstant { to: port.name.clone(), arm: fields::arm_of(port) };
+            removes.push(Item::intent(Entry::RemoveConstant, clear).keyed(key));
+        }
+        // What an `after:` names that `check` does not know (notation 3.4): no wire to select.
+        if port.order && port.constant.is_some() {
+            removes.push(
+                Item::intent(Entry::RemoveConstant, Intent::ClearConstant { to: port.name.clone(), arm: None }).keyed(Keyed::Of(Entry::Delete)),
+            );
         }
         // No wire goes to the template of a `string.format`, nor to an element.
         let of_a_notch = self.notch_of_a_value(at);
@@ -1087,7 +1093,7 @@ impl Canvas {
         if frame.offsets.is_none() && !self.on_a_plain_rectangle(frame, at) {
             // The box of a constant, or of a hole; just around it, the terminal goes first. That of the default of an input of
             // the function is its terminal.
-            let boxed = fields::box_under(drawing, at, &visible);
+            let boxed = fields::box_under(drawing, at, &visible).or_else(|| fields::constant_under(drawing, at, &visible));
             let inside = boxed.filter(|(_, capsule)| capsule.contains(at));
             if inside.is_none()
                 && let Some(square) = wiring::square_at(drawing, at, &visible)

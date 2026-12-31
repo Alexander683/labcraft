@@ -617,7 +617,7 @@ pub(crate) fn add_yield(
         }
         let constant = crate::add::read_constant(edit, text)?;
         // A path that reads a value of the function (`w.v`, `x.volts`) is no constant: as `constant.set`, refused.
-        if !crate::constant::values_read(edit.body_function()?, &constant).is_empty() {
+        if crate::constant::reads_a_value(edit.body_function()?, &constant) {
             return Err(EditError::invalid(
                 "value",
                 format!("`{}` reads a value: give a value by its name, `node.output`, or a constant", crate::cut(text)),
@@ -1385,7 +1385,10 @@ pub(crate) fn input_name(edit: &Edit, judge: &dyn Judge, statement: &Statement, 
                 Arg::Value { name: Some(name), .. } => Some(edit.text(*name).to_owned()),
                 Arg::Value { name: None, .. } => {
                     let position = args.iter().take(index).filter(|arg| matches!(arg, Arg::Value { name: None, .. })).count();
-                    let callable = callee(edit, judge, statement)?;
+                    let Some(callable) = callee(edit, judge, statement) else {
+                        // Nothing says what an unknown callee takes: the place among those without a name.
+                        return Some(position.to_string());
+                    };
                     input_at(callable.kind, &callable.inputs, callable.inputs.iter().position(|input| input.variadic), position)
                 }
                 Arg::After { .. } => Some("after".to_owned()),
@@ -2151,20 +2154,29 @@ fn call_end(
 ) -> Result<End, EditError> {
     let positional: Vec<usize> =
         call.args.iter().enumerate().filter(|(_, arg)| matches!(arg, Arg::Value { name: None, .. })).map(|(index, _)| index).collect();
+    // An argument that the text gives by a name, whether the callee has it or not.
+    let named = |input: &str| {
+        let at = call.args.iter().position(|arg| matches!(arg, Arg::Value { name: Some(name), .. } if edit.text(*name) == input));
+        at.map(|index| End::Slot(loc.clone(), Slot::Arg(index)))
+    };
     let Some(callable) = callable else {
         // An unknown callee: only what the text holds already.
         return match part {
-            Part::Name(input) => call
-                .args
-                .iter()
-                .position(|arg| matches!(arg, Arg::Value { name: Some(name), .. } if edit.text(*name) == input))
-                .map(|index| End::Slot(loc.clone(), Slot::Arg(index)))
-                .ok_or_else(|| unknown("of that name", Vec::new())),
+            Part::Name(input) => named(input).ok_or_else(|| unknown("of that name", Vec::new())),
+            Part::Index(index) => positional
+                .get(*index)
+                .map(|index| End::Slot(loc.clone(), Slot::Arg(*index)))
+                .ok_or_else(|| unknown("of that place: nothing says what an unknown function takes", Vec::new())),
             _ => Err(unknown("that the check knows", Vec::new())),
         };
     };
     let inputs: Vec<String> = callable.inputs.iter().map(|input| input.name.clone()).collect();
     if callable.kind == Kind::Variant {
+        if let Part::Name(input) = part
+            && let Some(end) = named(input)
+        {
+            return Ok(end);
+        }
         let index = match part {
             Part::Index(index) => Some(*index),
             Part::Alone if callable.inputs.len() == 1 => Some(0),
@@ -2186,7 +2198,11 @@ fn call_end(
         Part::Variadic(name, _) => inputs.iter().position(|input| input == name),
         Part::Index(_) | Part::Next(_) | Part::Source(_) => None,
     };
-    let Some(param) = param else { return Err(unknown("of that name", inputs)) };
+    let Some(param) = param else {
+        // One that the callee does not have, which can still be taken out.
+        let given = if let Part::Name(input) = part { named(input) } else { None };
+        return given.ok_or_else(|| unknown("of that name", inputs));
+    };
     let input = callable.inputs.get(param).ok_or_else(|| EditError::internal("a parameter past the signature"))?;
     if input.variadic {
         let Part::Variadic(_, at) = part else {
@@ -2362,7 +2378,7 @@ pub(crate) fn resolve_start(
 fn only_passes_a_value_on(function: &Function, statement: &Statement) -> bool {
     match &statement.kind {
         StatementKind::Binding { value: Rhs::Operand(Operand::Hole(_)), .. } => true,
-        StatementKind::Binding { value: Rhs::Operand(held @ Operand::Path(_)), .. } => !crate::constant::values_read(function, held).is_empty(),
+        StatementKind::Binding { value: Rhs::Operand(held @ Operand::Path(_)), .. } => crate::constant::reads_a_value(function, held),
         _ => false,
     }
 }

@@ -576,7 +576,8 @@ pub(crate) fn execute(
     // What the run says before its first node, so that `run.status` always has an answer.
     steer.progress(serde_json::from_str(&running(&Progress::default(), &of)).unwrap_or(Json::Null));
     let converter = program.functions.first().map(|top| Converter {
-        types: Types { table: &program.types, definitions: &program.definitions, names: &names, viewer: top.library },
+        types: Types { table: &program.types, definitions: &program.definitions, spellings: &program.spellings, names: &names, viewer: top.library },
+        spelling: None,
         max_nesting,
     });
     let mut control = Steering { clock, start, steer, of: copy_of(&of), converter, function: &function, handed: HashMap::new() };
@@ -658,7 +659,7 @@ pub(crate) fn execute(
     if want_texts && let Some(top) = program.functions.first() {
         let mut left = TEXTS_MAX;
         for (value, port) in end.outputs.iter().zip(&top.outputs) {
-            let text = (left > 0).then(|| labcraft_runtime::constant_text(env, top.library, value, port.ty, TEXT_MAX.min(left))).flatten();
+            let text = (left > 0).then(|| labcraft_runtime::constant_text(env, top.library, value, port, TEXT_MAX.min(left))).flatten();
             left = left.saturating_sub(text.as_ref().map_or(0, String::len));
             texts.push(text);
         }

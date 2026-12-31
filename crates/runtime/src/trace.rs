@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use labcraft_check::CheckedFile;
 use labcraft_graph::{Body as Source, Id, Rhs, StatementKind};
-use labcraft_ir::{Body, ElementId, EventSource, FunctionId, Node, NodeKind, Region};
+use labcraft_ir::{Body, ElementId, EventSource, FunctionId, Node, NodeKind, Port, Region};
 use labcraft_trace::{Caller as TraceCaller, Event, Header, Heard, Input, TraceWriter, WriteLimits, WriteValue};
 use labcraft_types::{Name, TyId};
 
@@ -34,6 +34,9 @@ struct Bound<'a> {
     /// The loops around each node in a loop, by its statement: the name of each, outermost first, one for each level of
     /// its `iter`, so that two nodes of one name in two loops are told apart (commands.md 8).
     loops: HashMap<Id, Rc<[&'a str]>>,
+    /// The outputs of the function whose type spells its units otherwise than their names (spec 3.3), by the statement that binds each, which
+    /// is in no body inside: a name bound there is another value, though it can be the same name.
+    written: HashMap<(Id, Name), &'a Port>,
 }
 
 /// An [`Observer`] that writes the trace of the run to `sink`. A sink that fails stops the trace, never the run.
@@ -120,18 +123,25 @@ impl<'a, W: io::Write> TraceObserver<'a, W> {
         let several = self.functions.get(&function).map_or(&empty, |bound| &bound.several);
         let Some(json) = json_of(self.env, function, handles) else { return };
         let names = self.env.names;
+        let written = |name: &Name, ty: TyId| self.functions.get(&function)?.written.get(&(node.origin, *name)).copied().filter(|port| port.ty == ty);
         let typed: Vec<(&str, _)> = node
             .outputs
             .iter()
             .zip(outputs)
-            .filter_map(|(port, value)| port.names.first().map(|name| (names.resolve(*name), json.typed(value, port.ty))))
+            .filter_map(|(port, value)| {
+                let name = port.names.first()?;
+                let typed = written(name, port.ty).map_or_else(|| json.typed(value, port.ty), |output| json.of_port(value, output));
+                Some((names.resolve(*name), typed))
+            })
             .collect();
         let out: Vec<(&str, &dyn WriteValue)> = typed.iter().map(|(name, value)| (*name, value as &dyn WriteValue)).collect();
         let own: Vec<(String, String)> = node
             .outputs
             .iter()
             .filter_map(|port| {
-                port.names.first().filter(|name| several.contains(name)).map(|name| (names.resolve(*name).to_owned(), json.type_text(port.ty)))
+                let name = port.names.first().filter(|name| several.contains(name))?;
+                let ty = written(name, port.ty).map_or_else(|| json.type_text(port.ty), |output| json.port_type_text(output));
+                Some((names.resolve(*name).to_owned(), ty))
             })
             .collect();
         let own: Vec<(&str, &str)> = own.iter().map(|(name, ty)| (name.as_str(), ty.as_str())).collect();
@@ -169,7 +179,7 @@ impl<W: io::Write> Observer for TraceObserver<'_, W> {
             .inputs
             .iter()
             .zip(inputs)
-            .map(|(port, value)| (names.resolve(port.name), json.type_text(port.ty), Some(json.typed(value, port.ty))))
+            .map(|(port, value)| (names.resolve(port.name), json.port_type_text(port), Some(json.of_port(value, port))))
             .collect();
         let inputs: Vec<Input<'_>> =
             shown.iter().filter_map(|(name, ty, value)| value.as_ref().map(|value| Input { name, ty, value: value as &dyn WriteValue })).collect();
@@ -217,12 +227,10 @@ impl<W: io::Write> Observer for TraceObserver<'_, W> {
 
     fn set(&mut self, at: i64, frame: u64, element: ElementId, value: &Value, by: SetBy, handles: &dyn Describe) {
         let function = self.function_of(frame);
-        let Some(declared) = self.env.program.functions.get(function.0 as usize).and_then(|function| function.elements.get(element.0 as usize))
-        else {
-            return;
-        };
+        let Some(top) = self.env.program.functions.get(function.0 as usize) else { return };
+        let Some(declared) = top.elements.get(element.0 as usize) else { return };
         let Some(json) = json_of(self.env, function, handles) else { return };
-        let typed = json.typed(value, declared.ty.unwrap_or(TyId::ERROR));
+        let typed = json.of_element(value, top, Some(declared));
         let by = match by {
             SetBy::Program => "ui.set",
             SetBy::Set => "set",
@@ -280,17 +288,20 @@ fn nanos(at: i64) -> u64 {
 }
 
 fn bound_of<'b>(env: Env<'b>, files: &[CheckedFile], function: FunctionId) -> Bound<'b> {
-    let mut bound = Bound { types: Vec::new(), several: HashSet::new(), arms: HashMap::new(), loops: HashMap::new() };
+    let mut bound = Bound { types: Vec::new(), several: HashSet::new(), arms: HashMap::new(), loops: HashMap::new(), written: HashMap::new() };
     let Some(declared) = env.program.functions.get(function.0 as usize) else { return bound };
     let Body::Region(region) = &declared.body else { return bound };
     let viewer = declared.library;
-    let mut seen: HashMap<Name, TyId> = HashMap::new();
-    let mut bind = |name: Name, ty: TyId, bound: &mut Bound| match seen.get(&name) {
+    let spelled: HashMap<Name, &Port> = declared.outputs.iter().filter(|port| port.spelling.is_some()).map(|port| (port.name, port)).collect();
+    // Each name with its type, and whether it is an output of `spelled`: the two write one type otherwise.
+    let mut seen: HashMap<Name, (TyId, bool)> = HashMap::new();
+    let mut bind = |name: Name, ty: TyId, output: Option<&Port>, bound: &mut Bound| match seen.get(&name) {
         None => {
-            seen.insert(name, ty);
-            bound.types.push((env.names.resolve(name).to_owned(), env.program.types.display(ty, viewer, env.names)));
+            seen.insert(name, (ty, output.is_some()));
+            let spelling = output.and_then(|output| output.spelling.as_deref());
+            bound.types.push((env.names.resolve(name).to_owned(), env.program.types.display_as(ty, spelling, viewer, env.names)));
         }
-        Some(first) if *first == ty => {}
+        Some(first) if *first == (ty, output.is_some()) => {}
         Some(_) => {
             bound.several.insert(name);
         }
@@ -298,17 +309,13 @@ fn bound_of<'b>(env: Env<'b>, files: &[CheckedFile], function: FunctionId) -> Bo
     // In the order of the lines: a structure, then the lines of its bodies, then what follows it.
     // Each body with the loops around it.
     let mut pending: Vec<(std::slice::Iter<'_, Node>, Rc<[&'b str]>)> = vec![(region.nodes.iter(), Rc::from([]))];
-    let enter = |region: &Region, bound: &mut Bound, bind: &mut dyn FnMut(Name, TyId, &mut Bound)| {
-        for value in &region.args {
-            for name in value.names.iter() {
-                bind(*name, value.ty, bound);
-            }
-        }
-    };
     // The inputs of the function are not bound by its body: the `in` of the `call` gives their types.
     while let Some((nodes, around)) = pending.last_mut() {
         let around = Rc::clone(around);
-        let Some(node) = nodes.next() else {
+        let next = nodes.next();
+        // The outputs of the function are bound by the lines of its own body.
+        let own = pending.len() == 1;
+        let Some(node) = next else {
             pending.pop();
             continue;
         };
@@ -317,12 +324,18 @@ fn bound_of<'b>(env: Env<'b>, files: &[CheckedFile], function: FunctionId) -> Bo
         }
         for value in node.outputs.iter() {
             for name in value.names.iter() {
-                bind(*name, value.ty, &mut bound);
+                let output = spelled.get(name).copied().filter(|port| own && port.ty == value.ty);
+                if let Some(output) = output {
+                    bound.written.insert((node.origin, *name), output);
+                }
+                bind(*name, value.ty, output, &mut bound);
             }
         }
         match &node.kind {
             NodeKind::Loop { region, .. } | NodeKind::For { region, .. } => {
-                enter(region, &mut bound, &mut bind);
+                for (name, ty) in names_in(region) {
+                    bind(name, ty, None, &mut bound);
+                }
                 let inner: Rc<[&'b str]> = around.iter().copied().chain(std::iter::once(env.names.resolve(node.name))).collect();
                 pending.push((region.nodes.iter(), inner));
             }
@@ -331,8 +344,8 @@ fn bound_of<'b>(env: Env<'b>, files: &[CheckedFile], function: FunctionId) -> Bo
                 for arm in arms.iter().rev() {
                     pending.push((arm.region.nodes.iter(), Rc::clone(&around)));
                 }
-                for arm in arms {
-                    enter(&arm.region, &mut bound, &mut bind);
+                for (name, ty) in arms.iter().flat_map(|arm| names_in(&arm.region)) {
+                    bind(name, ty, None, &mut bound);
                 }
             }
             _ => {}
@@ -344,6 +357,11 @@ fn bound_of<'b>(env: Env<'b>, files: &[CheckedFile], function: FunctionId) -> Bo
         arm_texts(file, env, &mut bound.arms);
     }
     bound
+}
+
+/// The names that a body begins with, each with the type of its value.
+fn names_in(region: &Region) -> impl Iterator<Item = (Name, TyId)> + '_ {
+    region.args.iter().flat_map(|value| value.names.iter().map(|name| (*name, value.ty)))
 }
 
 /// The text of each arm of the file, its patterns as the text writes them (`format::write_pattern`), joined as a list is

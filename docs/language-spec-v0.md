@@ -444,8 +444,8 @@ fn spectrum(samples: [f64[V]], rate: f64[Hz]) -> (magnitude: [f64[V]], err: erro
 
 ### 4.2 The manifest of a library
 
-`check` reads what follows ([cli.md](cli.md) 3). The commands and the pages of the window that write a manifest are planned for
-release 0.10.0 ([acceptance-0.10.0.md](acceptance-0.10.0.md)).
+`check` reads what follows ([cli.md](cli.md) 3), and the commands of a library write it ([commands.md](commands.md) 6.7). The
+pages of the window that do are planned for release 0.10.0 ([acceptance-0.10.0.md](acceptance-0.10.0.md)).
 
 A folder with a manifest alone is a library too, with nothing in it yet.
 
@@ -1167,7 +1167,8 @@ An `error` value is either `none`, or an error with:
 | `origin` | node, function and chain of callers |
 | `others` | merged errors (7.4) |
 
-Categories are hierarchical. A library declares its own in its manifest. A program does not read these
+Categories are hierarchical. A library declares its own in its manifest. A category is not a name of the library, even when it
+starts like one: `meas.overload` stays as it is written when the library `meas` is renamed. A program does not read these
 fields as a path in v0: `e.code` is rejected, and `handle` is how an error is told apart (7.3).
 
 ### 7.2 Automatic propagation

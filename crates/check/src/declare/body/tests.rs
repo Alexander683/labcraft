@@ -539,7 +539,7 @@ fn what_a_path_names_does_not_depend_on_another_file() {
     struct Dep;
     impl Libraries for Dep {
         fn find(&self, name: &str, _: Origin) -> Found {
-            if name == "dep" { Found::Library(source("dep", &[("<dep>/g.lcf", "fn g() -> () {}")])) } else { Found::NotFound }
+            if name == "dep" { Found::Library(Box::new(source("dep", &[("<dep>/g.lcf", "fn g() -> () {}")]))) } else { Found::NotFound }
         }
     }
     let run_with = |files: &[(&str, &str)]| {
@@ -780,7 +780,7 @@ fn a_dependency_is_read_for_what_it_declares() {
     impl Libraries for One {
         fn find(&self, name: &str, _: Origin) -> Found {
             if name == "lib" {
-                Found::Library(source("lib", &[("<lib>/g.lcf", "fn g() -> (x: i32) {\n    x = nowhere\n}")]))
+                Found::Library(Box::new(source("lib", &[("<lib>/g.lcf", "fn g() -> (x: i32) {\n    x = nowhere\n}")])))
             } else {
                 Found::NotFound
             }
@@ -1083,7 +1083,7 @@ fn lc2002_proposes_nearest_function_and_keeps_core_fix_first() {
     impl Libraries for Scpi {
         fn find(&self, name: &str, _: Origin) -> Found {
             if name == "scpi" {
-                Found::Library(source("scpi", &[("query_f64.lcf", "fn query_f64(cmd: string) -> (v: f64) {\n    v = 1.0\n}")]))
+                Found::Library(Box::new(source("scpi", &[("query_f64.lcf", "fn query_f64(cmd: string) -> (v: f64) {\n    v = 1.0\n}")])))
             } else {
                 Found::NotFound
             }
@@ -1178,7 +1178,11 @@ fn lc2003_proposes_nearest_type_and_respects_ties_and_distance() {
     struct DepTypes;
     impl Libraries for DepTypes {
         fn find(&self, name: &str, _: Origin) -> Found {
-            if name == "dep" { Found::Library(source("dep", &[("Reading.lct", "type Reading = struct { value: f64 }")])) } else { Found::NotFound }
+            if name == "dep" {
+                Found::Library(Box::new(source("dep", &[("Reading.lct", "type Reading = struct { value: f64 }")])))
+            } else {
+                Found::NotFound
+            }
         }
     }
     let qual = check_with(source("", &[("f.lcf", "use dep\n\nfn f(a: dep.Reding) -> () {}")]), &DepTypes);
@@ -1206,7 +1210,7 @@ fn lc2004_proposes_nearest_library_and_respects_ties_and_distance() {
     impl Libraries for KnownLibs {
         fn find(&self, name: &str, _: Origin) -> Found {
             match name {
-                "scpi" | "alpha" | "alphe" => Found::Library(source(name, &[("f.lcf", "fn f() -> () {}")])),
+                "scpi" | "alpha" | "alphe" => Found::Library(Box::new(source(name, &[("f.lcf", "fn f() -> () {}")]))),
                 _ => Found::NotFound,
             }
         }

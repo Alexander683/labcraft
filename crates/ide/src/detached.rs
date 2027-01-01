@@ -14,7 +14,7 @@ use labcraft_engine::view::{Opened, Published, Shown};
 use serde::{Deserialize, Serialize};
 
 use crate::messages::Kind;
-use crate::{Content, Host, Ide, Outward, Pane, pane, panels, project};
+use crate::{Content, Host, Ide, Outward, Pane, column, pane, panels, project};
 
 /// Whether LabCraft can open each function in a window of the system (ide.md 9): the desktop, where it says where windows are;
 /// not a web page.
@@ -190,6 +190,24 @@ impl Opening {
 /// Where a window of the system of `size` points, placed as `kept`, opens on the screens there are, as the dock places it.
 pub(crate) fn landing(ctx: &egui::Context, kept: &Placement, size: egui::Vec2) -> Placement {
     place(Some(kept), &WindowHost::of(ctx).monitors(), None, &Defaults::new(size.into(), [1.0; 2]))
+}
+
+/// Where a window of the system opens, at the centre of the screen of the window of the project, of the window that has the keyboard when
+/// that one is in the taskbar. `size` gives its size in points for the room there; none where the system does not list its screens, and
+/// it then opens over the corner of the window of the project.
+pub(crate) fn centred(ctx: &egui::Context, size: impl FnOnce(Option<egui::Vec2>) -> egui::Vec2) -> egui::Rect {
+    let system = WindowHost::of(ctx);
+    let screen = |viewport| {
+        let facts = system.facts(viewport).filter(|facts| facts.state != WindowState::Minimized)?;
+        column::work_area(&system, &facts)
+    };
+    match screen(egui::ViewportId::ROOT).or_else(|| screen(system.key_window())) {
+        Some(room) => egui::Rect::from_center_size(room.center(), size(Some(room.size()))),
+        None => {
+            let corner = system.facts(egui::ViewportId::ROOT).map_or(egui::Pos2::ZERO, |facts| facts.inner.min);
+            egui::Rect::from_min_size(corner, size(None))
+        }
+    }
 }
 
 /// What the user asked for in one window.
@@ -512,7 +530,7 @@ pub(crate) fn bring_project(ctx: &egui::Context) {
 }
 
 /// Brings a window to the front by `action`, out of the taskbar first.
-fn bring(ctx: &egui::Context, viewport: egui::ViewportId, action: WindowAction) {
+pub(crate) fn bring(ctx: &egui::Context, viewport: egui::ViewportId, action: WindowAction) {
     let system = WindowHost::of(ctx);
     if is_minimized(ctx, viewport) {
         system.act(viewport, WindowAction::Restore);

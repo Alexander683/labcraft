@@ -14,25 +14,29 @@ use super::detached::{ASKED, CHILDREN, FOCUSED, MINIMIZED, bar_of_project, focus
 use super::*;
 
 /// The window of the project as the test starts it, on the desktop.
-const WHOLE: Rect = Rect { min: pos2(200.0, 100.0), max: pos2(1480.0, 900.0) };
+pub(super) const WHOLE: Rect = Rect { min: pos2(200.0, 100.0), max: pos2(1480.0, 900.0) };
 
 /// What the system did with the window of the project, and the commands that the window sent to the others.
 #[derive(Default)]
-struct Desktop {
+pub(super) struct Desktop {
     least: Option<Vec2>,
     maximized: bool,
     /// The widths that the window of the project had, one after the other.
     widths: Vec<f32>,
-    focused: Vec<ViewportId>,
+    pub(super) focused: Vec<ViewportId>,
     raised: bool,
+    /// The sizes asked for the other windows, and their limits.
+    pub(super) sized: Vec<ViewportCommand>,
+    /// The windows whose drag the system took.
+    pub(super) dragged: Vec<ViewportId>,
 }
 
-fn place_of(harness: &mut Harness<'_, State>) -> Rect {
+pub(super) fn place_of(harness: &mut Harness<'_, State>) -> Rect {
     harness.input_mut().viewports.entry(ViewportId::ROOT).or_default().outer_rect.unwrap()
 }
 
 /// `n` frames, the system doing what the window of the project asks after each.
-fn frames(harness: &mut Harness<'_, State>, desktop: &mut Desktop, n: usize) {
+pub(super) fn frames(harness: &mut Harness<'_, State>, desktop: &mut Desktop, n: usize) {
     for _ in 0..n {
         ASKED.take();
         steps(harness, 1);
@@ -44,6 +48,7 @@ fn frames(harness: &mut Harness<'_, State>, desktop: &mut Desktop, n: usize) {
         for (id, command) in commands {
             match command {
                 ViewportCommand::Focus => desktop.focused.push(id),
+                ViewportCommand::StartDrag => desktop.dragged.push(id),
                 ViewportCommand::WindowLevel(_) if id != ViewportId::ROOT => desktop.raised = true,
                 ViewportCommand::OuterPosition(at) if id == ViewportId::ROOT => place = Rect::from_min_size(at, place.size()),
                 ViewportCommand::InnerSize(size) if id == ViewportId::ROOT => {
@@ -51,6 +56,7 @@ fn frames(harness: &mut Harness<'_, State>, desktop: &mut Desktop, n: usize) {
                 }
                 ViewportCommand::MinInnerSize(least) if id == ViewportId::ROOT => desktop.least = Some(least),
                 ViewportCommand::Maximized(on) if id == ViewportId::ROOT => desktop.maximized = on,
+                ViewportCommand::InnerSize(_) | ViewportCommand::MinInnerSize(_) | ViewportCommand::MaxInnerSize(_) => desktop.sized.push(command),
                 _ => {}
             }
         }
@@ -60,7 +66,7 @@ fn frames(harness: &mut Harness<'_, State>, desktop: &mut Desktop, n: usize) {
 }
 
 /// The window of the project at `place`, as the system says it.
-fn put(harness: &mut Harness<'_, State>, desktop: &Desktop, place: Rect) {
+pub(super) fn put(harness: &mut Harness<'_, State>, desktop: &Desktop, place: Rect) {
     let info = harness.input_mut().viewports.entry(ViewportId::ROOT).or_default();
     info.inner_rect = Some(place);
     info.outer_rect = Some(place);
@@ -77,7 +83,7 @@ fn minimize(harness: &mut Harness<'_, State>, desktop: &Desktop, minimized: bool
     harness.set_size(place.size());
 }
 
-fn windows(harness: &Harness<'_, State>) -> Vec<String> {
+pub(super) fn windows(harness: &Harness<'_, State>) -> Vec<String> {
     let view = harness.state().host.snapshot().view;
     view.detached.iter().filter_map(labcraft_engine::view::Shown::tab).map(|tab| tab.name().to_owned()).collect()
 }
@@ -88,12 +94,17 @@ fn tabs(harness: &Harness<'_, State>) -> Vec<Opened> {
 
 /// `main`, `helper` and `broken` open in tabs, `helper` shown, on a desktop that has windows.
 fn three_tabs(prefs: Prefs) -> (Harness<'static, State>, Desktop) {
+    three_tabs_framed(prefs, None)
+}
+
+/// [`three_tabs`], in windows whose frame was decided so.
+pub(super) fn three_tabs_framed(prefs: Prefs, frame: Option<craft_window::policy::Decision>) -> (Harness<'static, State>, Desktop) {
     let host = fake();
     host.session.borrow_mut().with_windows();
     for function in ["broken", "helper"] {
         host.session.borrow_mut().execute("view.show_function", &json!({ "function": function })).unwrap();
     }
-    let mut harness = harness_with(host, prefs);
+    let mut harness = harness_framed(host, prefs, frame);
     open_windows(&harness.ctx);
     let mut desktop = Desktop::default();
     put(&mut harness, &desktop, WHOLE);
@@ -103,7 +114,7 @@ fn three_tabs(prefs: Prefs) -> (Harness<'static, State>, Desktop) {
 }
 
 /// The button of the top bar, in a whole window or in the column.
-fn turn(harness: &mut Harness<'_, State>, desktop: &mut Desktop) {
+pub(super) fn turn(harness: &mut Harness<'_, State>, desktop: &mut Desktop) {
     let at = with_role(harness, "Every function in its window", Role::Button).expect("the button of the mode").rect().center();
     click_at(harness, desktop, at, 1);
     frames(harness, desktop, 4);
@@ -116,13 +127,13 @@ fn in_windows() -> (Harness<'static, State>, Desktop) {
     (harness, desktop)
 }
 
-fn click_line(harness: &mut Harness<'_, State>, desktop: &mut Desktop, function: &str, times: usize) {
+pub(super) fn click_line(harness: &mut Harness<'_, State>, desktop: &mut Desktop, function: &str, times: usize) {
     let at = harness.query_all_by_label(function).map(|node| node.rect().center()).next().unwrap_or_else(|| panic!("no line {function}"));
     click_at(harness, desktop, at, times);
 }
 
 /// `times` clicks in one frame, whose events all reach the pass that [`frames`] reads.
-fn click_at(harness: &mut Harness<'_, State>, desktop: &mut Desktop, at: egui::Pos2, times: usize) {
+pub(super) fn click_at(harness: &mut Harness<'_, State>, desktop: &mut Desktop, at: egui::Pos2, times: usize) {
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     harness.input_mut().events.push(egui::Event::PointerMoved(at));
     harness.input_mut().events.extend([true, false].repeat(times).into_iter().map(button));
@@ -130,7 +141,7 @@ fn click_at(harness: &mut Harness<'_, State>, desktop: &mut Desktop, at: egui::P
 }
 
 /// A command in the palette of the window of the project.
-fn command(harness: &mut Harness<'_, State>, desktop: &mut Desktop, typed: &str) {
+pub(super) fn command(harness: &mut Harness<'_, State>, desktop: &mut Desktop, typed: &str) {
     let key = |key, modifiers| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
     harness.input_mut().events.extend(key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT));
     frames(harness, desktop, 3);
@@ -141,13 +152,13 @@ fn command(harness: &mut Harness<'_, State>, desktop: &mut Desktop, typed: &str)
 }
 
 /// The user goes back to the window of the project from that of a function.
-fn to_project(harness: &mut Harness<'_, State>, function: &str) {
+pub(super) fn to_project(harness: &mut Harness<'_, State>, function: &str) {
     focus(harness, Some(function));
     focus(harness, None);
 }
 
 /// A click on the element `named` in the window of `function`.
-fn click_in(harness: &mut Harness<'_, State>, desktop: &mut Desktop, function: &str, named: &str) {
+pub(super) fn click_in(harness: &mut Harness<'_, State>, desktop: &mut Desktop, function: &str, named: &str) {
     let pos = place_in(function, named);
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
@@ -157,7 +168,7 @@ fn click_in(harness: &mut Harness<'_, State>, desktop: &mut Desktop, function: &
     frames(harness, desktop, 6);
 }
 
-fn viewport_of(function: &str) -> ViewportId {
+pub(super) fn viewport_of(function: &str) -> ViewportId {
     CHILDREN.with_borrow(|children| children.get(function).and_then(|child| child.id)).unwrap_or_else(|| panic!("no window of {function}"))
 }
 
@@ -297,12 +308,16 @@ fn the_column_stays_with_no_window_left() {
     assert_eq!((windows(&harness).len(), place_of(&mut harness).width()), (1, 340.0));
 }
 
+/// A screen of the desktop, with a taskbar 40 high at its bottom.
+pub(super) fn screen(name: &str, x: i32, [width, height]: [u32; 2]) -> Monitor {
+    Monitor::new(MonitorKey::new(name, [width, height]), [x, 0], [width, height], 1.0).with_work_px([x, 0], [width, height - 40])
+}
+
 /// Maximized, the window becomes a column at the left edge of its screen, over the height that the taskbar leaves, and is
 /// maximized again once the mode is off. The corner of a maximized window is out of its screen, on another one here.
 #[test]
 fn a_maximized_window_becomes_a_column_at_the_edge_of_its_screen() {
-    let screen = |name: &str, x: i32| Monitor::new(MonitorKey::new(name, [1920, 1080]), [x, 0], [1920, 1080], 1.0).with_work_px([x, 0], [1920, 1040]);
-    SCREENS.set(vec![screen("left", -1920), screen("right", 0)]);
+    SCREENS.set(vec![screen("left", -1920, [1920, 1080]), screen("right", 0, [1920, 1080])]);
     let (mut harness, mut desktop) = three_tabs(Prefs::default());
     desktop.maximized = true;
     put(&mut harness, &desktop, Rect::from_min_max(pos2(-7.0, -7.0), pos2(1927.0, 1047.0)));

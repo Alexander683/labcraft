@@ -1,21 +1,26 @@
 //! The fuzzy search of the command palette, the one that quick insertion uses too (notation 2.6): the letters of the
-//! query, in order, in the text, case and accents of ASCII aside. Deterministic and offline: the same query on the same
+//! query, in order, in the text, capitals and accents aside. Deterministic and offline: the same query on the same
 //! list gives the same order, the best match first, then the alphabet.
 
 /// How well `query` matches `text`: none when its letters are not all in `text`, in order. Higher is better: a match at
 /// the start of a word, and letters that follow one another, count more; a shorter text wins a tie.
 pub fn score(query: &str, text: &str) -> Option<i64> {
-    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    let query: Vec<char> = kit_i18n::searched(query).chars().filter(|c| !c.is_whitespace()).collect();
     if query.is_empty() {
         return Some(0);
     }
+    let letters = kit_i18n::searched_letters(text);
     let text: Vec<char> = text.chars().collect();
     let mut score: i64 = 0;
     let mut at = 0;
     let mut previous: Option<usize> = None;
     for wanted in &query {
-        let found = (at..text.len()).find(|&index| text.get(index).is_some_and(|c| c.to_lowercase().eq(std::iter::once(*wanted))))?;
-        let starts_word = found == 0 || text.get(found - 1).is_some_and(|before| !before.is_alphanumeric()) || is_hump(&text, found);
+        let found = (at..letters.len()).find(|&index| letters.get(index).is_some_and(|(_, letter)| letter == wanted))?;
+        // The letter of the text, and whether what is found is the first that it gives.
+        let (place, first) = letters
+            .get(found)
+            .map_or((0, true), |(place, _)| (*place, found == 0 || letters.get(found - 1).is_none_or(|(before, _)| before != place)));
+        let starts_word = first && (place == 0 || text.get(place - 1).is_some_and(|before| !before.is_alphanumeric()) || is_hump(&text, place));
         score += if starts_word { 8 } else { 1 };
         if previous.is_some_and(|previous| previous + 1 == found) {
             score += 4;
@@ -59,6 +64,15 @@ mod tests {
         assert!(score("dn", "node").is_none());
         assert!(score("", "anything").is_some());
         assert!(score("NODE", "node.add").is_some());
+    }
+
+    #[test]
+    fn an_accent_is_not_asked_for() {
+        assert!(score("reg", "Réglages").is_some() && score("RÉG", "reglages").is_some());
+        for name in ["전압", "mise_en_œuvre", "l\u{2019}exécution"] {
+            assert!(score(name, name).is_some(), "{name}");
+        }
+        assert!(score("l'exec", "l\u{2019}exécution").is_some() && score("oeuvre", "œuvre").is_some());
     }
 
     #[test]

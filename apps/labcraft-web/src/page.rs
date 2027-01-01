@@ -84,6 +84,9 @@ pub fn start() {
             (Ok(()), Some(loading)) => loading.remove(),
             // `index.html` says it in `#loading`, which stops waiting.
             (Err(error), Some(loading)) => {
+                // Before any window, which would have set it.
+                labcraft_ide::give_languages();
+                kit_i18n::set_language(kit_i18n::of_the_system());
                 let _ = loading.set_attribute("data-failed", "");
                 loading.set_text_content(Some(&tf!(
                     "LabCraft could not start: {why}. It needs a browser with WebGPU or WebGL2. LabCraft on GitHub: {address}",
@@ -215,6 +218,7 @@ impl Page {
             guarded: false,
         };
         page.ide.set_system(asked_by_the_system());
+        page.ide.follow_system_language();
         page.ide.set_machine(crate::host::machine());
         // The folder and the function of the address; without one, the start page.
         let link = address();

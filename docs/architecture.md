@@ -2510,11 +2510,17 @@ and the two apps:
 - A text kept from one frame to the next (a message, a hint, a notice) is a `Said` (`says!`, `counts!`, `Said::kept_english` for a constant), which
   follows the language when it is shown; so is a text that goes in another, such as the name of a command. A `String` does not become a
   `Said` by itself, so that a text that nobody translated does not compile.
-- What the session returns (the refusal of a command, a step of the history) goes through `message`, which finds the sentence by its template, and
-  shows the English when it has none. The refusals have none: they stay in English.
+- What the session returns and the window says as its own (a step of the history, the note of a drawing, why the canvas refuses a gesture) goes
+  through `message`, which finds the sentence by its template, and shows the English when it has none. The refusal of a command stays in English:
+  it is kept by `Said::as_it_is`. The label that the window gives to a batch is marked with `en!`, since the history shows it.
 - The names of the project, the text of a file, the id of a command, a type, a key of the settings and a diagnostic stay as they are.
 - No code compares a shown text, and the id of a widget never comes from one: both would change with the language.
 
+The catalogs are in `i18n/`, a file for each language, in the format of `craft-i18n` (a context, the English, the translation), and `crates/ide/src/language.rs`
+embeds them, for the desktop and the web alike: nothing is read from the disk. `kit-i18n` knows none of them: the window gives them to it as it is made, and follows
+`appearance.language`. A search compares by `kit_i18n::searched`, and looks in the English too.
+
+`crates/ide/tests/catalog.rs` reads the source for what is looked up, and fails on a text with no row and on a row that nothing looks up.
 `crates/ide/tests/window/translated.rs` opens the surfaces of the window in a language made for tests, which marks each text that went through
 `kit_i18n`, and fails on a text without the mark, painted or said to a screen reader; what stays the same in every language is in its lists, with the reason.
 

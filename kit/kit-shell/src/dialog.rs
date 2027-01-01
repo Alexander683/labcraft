@@ -220,7 +220,8 @@ pub enum Side {
     End,
 }
 
-/// The last row of a dialog with one button, which `add` puts at the right end, whatever the width of its window.
+/// The last row of a dialog whose buttons fit on one line whatever the width of its window: `add` puts them at the right end, the
+/// main one first, which is the last of the row.
 pub fn end(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add));
 }

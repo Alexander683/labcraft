@@ -215,6 +215,9 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 never,
                 name: to,
                 caption: terminal.name.clone(),
+                held: ((key.is_none() || meets) && matches!(holds, Holds::Wire | Holds::Constant(_)))
+                    .then(|| types.of(context, Key::Id(terminal.ty), &terminal.ty_text))
+                    .flatten(),
                 ty: key.and_then(|key| types.of(context, key, ty_text)),
                 unit: terminal.unit.clone(),
                 // A value of a variadic parameter, or an element of an array, whose node names it; not the only element of
@@ -225,6 +228,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 bound,
                 literal: terminal.seldom().literal.clone().filter(|_| !the_end).unwrap_or_default(),
                 constant: boxed.filter(|_| terminal.constant.is_some()),
+                unknown: terminal.is_unknown(),
                 tag: boxed.filter(|_| terminal.constant.is_none()),
                 in_box: terminal.constant.as_deref().and_then(|constant| crate::constant::in_box(constant, terminal.family, false)),
                 opening: opening(terminal, settled_family),
@@ -309,12 +313,14 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 name: from,
                 caption: terminal.name.clone(),
                 ty: types.of(context, Key::Id(terminal.ty), &terminal.ty_text),
+                held: None,
                 unit: terminal.unit.clone(),
                 removable: false,
                 meets: false,
                 bound: None,
                 literal: String::new(),
                 constant: None,
+                unknown: false,
                 tag: None,
                 in_box: None,
                 opening: crate::Opening::Field,
@@ -373,12 +379,14 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 name: if name.is_empty() { String::new() } else { format!("{name}.after") },
                 caption: "after".to_owned(),
                 ty: None,
+                held: None,
                 unit: None,
                 removable: false,
                 meets: false,
                 bound: None,
                 literal: String::new(),
                 constant: at.waits_on,
+                unknown: false,
                 tag: None,
                 in_box: None,
                 opening: crate::Opening::Field,
@@ -548,6 +556,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                         Edge::Until => types.of(context, Key::Fixed(Ty::Bool), "bool"),
                         _ => types.of(context, Key::Id(terminal.terminal.ty), &terminal.terminal.ty_text),
                     },
+                    held: None,
                     unit: terminal.terminal.unit.clone(),
                     removable: false,
                     meets: false,
@@ -557,6 +566,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                         None => terminal.terminal.seldom().literal.clone().unwrap_or_default(),
                     },
                     constant: written.as_ref().map_or(constant, |(node, _)| node.constant),
+                    unknown: written.as_ref().map_or(terminal.terminal.is_unknown(), |(_, constant)| constant.is_unknown()),
                     tag: None,
                     in_box: match &written {
                         Some((node, _)) => node.in_box,
@@ -1195,7 +1205,7 @@ pub(crate) fn named_structures(drawing: &Drawing) -> impl Iterator<Item = (usize
 }
 
 /// The arm in tabs that holds `node`, the nearest one, by its index in [`Drawing::arms`].
-pub(crate) fn arm_around(drawing: &Drawing, node: &crate::Placed) -> Option<usize> {
+pub fn arm_around(drawing: &Drawing, node: &crate::Placed) -> Option<usize> {
     outward(drawing, node.body).find_map(|body| shown_by(drawing, body))
 }
 

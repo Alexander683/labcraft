@@ -1,15 +1,17 @@
 //! The signature on the canvas (visual notation 2.4; decisions of the owner, 2026-11-19): the terminals of the frame of
 //! the function, renamed, typed, given a default or removed; a terminal of a node that holds nothing made an input or an
-//! output of the function, by its context menu or by a wire dropped on the edge of the frame. The canvas says what it
-//! asks; the commands judge it again (`signature.*`, commands.md 6.7).
+//! output of the function by its context menu, and one that holds something too by a wire dropped on the edge of the
+//! frame. The canvas says what it asks; the commands judge it again (`signature.*`, commands.md 6.7).
 
 use std::collections::BTreeSet;
 
 use egui::{Pos2, Vec2};
-use kit_i18n::{Said, says};
-use labcraft_diagram::{Drawing, Holds, Port, Shape};
+use kit_i18n::{Said, en, says};
+use labcraft_diagram::{Drawing, Holds, Port, Refusal, Shape, type_asked};
 // For a value, `taken` comes from `names_taken`; `signature.add` and `constant.add` judge the name again.
 pub use labcraft_format::fresh;
+use labcraft_format::{Lexer, TokenKind};
+use labcraft_types::{Interner, Report};
 
 use crate::Intent;
 use crate::fields::FieldKind;
@@ -54,7 +56,7 @@ pub fn own_name(function: &str) -> &str {
 }
 
 /// The frame of the function, in units: its left, top, right and bottom.
-fn function_frame(drawing: &Drawing) -> Option<(f32, f32, f32, f32)> {
+pub(crate) fn function_frame(drawing: &Drawing) -> Option<(f32, f32, f32, f32)> {
     let body = drawing.bodies.first()?;
     let (x, y, width, height) = body.frame;
     Some((x as f32 / 100.0, y as f32 / 100.0, (x + width) as f32 / 100.0, (y + height) as f32 / 100.0))
@@ -129,10 +131,7 @@ pub(crate) fn names_taken(drawing: &Drawing) -> BTreeSet<String> {
 /// What a terminal of a node that holds nothing can become (notation 2.4): an input of the function for an input, an
 /// output for an output; its type as the language writes it, when `check` knows it. None for another terminal.
 pub(crate) fn makeable(drawing: &Drawing, at: usize) -> Option<(bool, Option<String>)> {
-    let port = drawing.ports.get(at)?;
-    if port.frame || port.placed.is_none() || port.name.is_empty() || port.order || !port.never.is_empty() {
-        return None;
-    }
+    let port = drawing.ports.get(at).filter(|port| !port.frame && makes(port))?;
     let free =
         if port.input { matches!(port.holds, Holds::Missing | Holds::Default(_) | Holds::Hole | Holds::Nothing) } else { port.group.is_none() };
     if !free {
@@ -204,23 +203,84 @@ pub(crate) fn asked_name(drawing: &Drawing, port: &Port) -> String {
 /// the terminal named after the terminal of the node, or of the structure, whose constant becomes its default. None when
 /// it cannot be made, its type is not known, or its constant is cut.
 pub(crate) fn make(drawing: &Drawing, at: usize) -> Option<Intent> {
-    let (input, ty) = in_the_menu(drawing, at)?;
+    let (_, ty) = in_the_menu(drawing, at)?;
     let ty = ty.filter(|_| !cut_constant(drawing, at))?;
     let port = drawing.ports.get(at)?;
+    Some(made(drawing, port, ty, None))
+}
+
+/// The terminal of the function of type `ty` that the input or the output `port` becomes, at the height `y` when one is chosen. What the input holds is
+/// replaced, and its constant becomes the default.
+pub(crate) fn made(drawing: &Drawing, port: &Port, ty: String, y: Option<i64>) -> Intent {
+    let input = port.input;
     let mut taken = names_taken(drawing);
-    // The value of an output is the one the output takes: its own name is free for it.
-    if !input {
+    // The value of an output is the one the output takes: its own name is free for it, unless it gives an output of the function already.
+    let given = || drawing.ports.iter().any(|other| of_the_function(other) && other.caption == port.value);
+    if !input && !given() {
         taken.remove(&port.value);
     }
     let name = fresh(base_name(made_base(port, input), "value"), &taken);
-    Some(if input {
-        let default = matches!(port.holds, Holds::Constant(_)).then(|| port.literal.clone());
-        let arm = crate::fields::arm_of(port);
-        Intent::MakeTerminal { terminal: format!("input {name}"), ty, from: name, to: port.name.clone(), arm, default }
+    if input {
+        let default = (matches!(port.holds, Holds::Constant(_)) || starts_from_a_constant(port)).then(|| port.literal.clone());
+        let (arm, replace) = (crate::fields::arm_of(port), holds_something(port));
+        Intent::MakeTerminal { terminal: format!("input {name}"), ty, from: name, to: port.name.clone(), arm, default, replace, y }
     } else {
-        let to = format!("output {name}");
-        Intent::MakeTerminal { terminal: format!("output {name}"), ty, from: port.name.clone(), to, arm: None, default: None }
-    })
+        let (terminal, from) = (format!("output {name}"), crate::wiring::start_name(drawing, port));
+        // A value that has the name of the new output gives it as soon as it is there (commands.md 6.7, `wire.occupied`).
+        let replace = name == port.value;
+        Intent::MakeTerminal { to: terminal.clone(), terminal, ty, from, arm: None, default: None, replace, y }
+    }
+}
+
+/// Whether `port` is the range that a `for` walks from a constant to a wired end (`0..n`): it is its start that the name of the input means
+/// (commands.md 9.2), so a new wire replaces that constant, and the end keeps its wire.
+pub(crate) fn starts_from_a_constant(port: &Port) -> bool {
+    port.input && port.holds == Holds::Wire && !port.literal.is_empty() && !port.literal.starts_with('[')
+}
+
+/// Whether an input holds a wire or a constant, which a new wire replaces.
+pub(crate) fn holds_something(port: &Port) -> bool {
+    port.input && matches!(port.holds, Holds::Wire | Holds::Constant(_))
+}
+
+/// Whether a wire from `port` makes a terminal on the edge of the function, or says why not ([`made_by_wire`]).
+pub(crate) fn makes(port: &Port) -> bool {
+    port.placed.is_some() && !port.name.is_empty() && !port.order && port.never.is_empty() && (port.input || !port.frame)
+}
+
+/// The type of what a wire from the terminal `at` makes on the edge of the function (notation 2.6, "A terminal made by a wire"), or why it makes
+/// nothing: an input of it from any input of a node or of a structure, wired or not, but for an `after:` and for what no wire reaches; an output from
+/// any output, read or not. None from another terminal: one of the function, or a value that a structure gives its body.
+pub(crate) fn made_by_wire(drawing: &Drawing, at: usize) -> Option<Result<String, Refusal>> {
+    let port = drawing.ports.get(at).filter(|port| makes(port))?;
+    let refused = |code: &'static str, message: String| Some(Err(Refusal { code, message }));
+    // Of a loop, or inside one.
+    let looping = || drawing.bodies.iter().enumerate().any(|(body, found)| found.looping && drawing.body_within(port.body, body));
+    if !port.input && looping() {
+        return refused("wire.out_of_scope", format!("`{}` is inside a loop: take it out by the right edge of the loop first", port.name));
+    }
+    let asked = if port.input { type_asked(drawing, port) } else { known_type(drawing, port).map_or("", String::as_str) };
+    if matches!(port.holds, Holds::Constant(_)) {
+        if cut_constant(drawing, at) {
+            return refused("params.invalid", en!("This constant is too long to become a default from here").to_owned());
+        }
+        if port.unknown || !is_whole_constant(&port.literal) {
+            return refused("params.invalid", en!("What it holds is no constant that an input can have as its default").to_owned());
+        }
+    }
+    // What it holds says more than the other input of its type variable.
+    let held = port.held.and_then(|ty| drawing.types.get(ty)).map(String::as_str);
+    match held.or(Some(asked)).filter(|ty| !ty.is_empty()) {
+        Some(ty) => Some(Ok(ty.to_owned())),
+        None => refused("params.invalid", en!("Its type is not known: add the terminal from the edge of the frame").to_owned()),
+    }
+}
+
+/// Whether the constant `literal`, as the file writes it, is one of the language: no hole in it.
+fn is_whole_constant(literal: &str) -> bool {
+    let (mut names, mut report) = (Interner::new(), Report::new(1));
+    let mut tokens = Lexer::new(literal, &mut names, &mut report);
+    tokens.all(|token| token.is_ok_and(|token| token.kind != TokenKind::Question))
 }
 
 /// The title of the frame of the function (`fn settle`, notation 2): the name of the function, which a field renames,

@@ -4437,9 +4437,26 @@ impl Ide {
         }
         let actions: Vec<Action<Pane>> = of_dock.into_iter().chain(own_actions).collect();
         let moved = !actions.is_empty();
-        if actions.iter().any(|action| !matches!(action, Action::Activate { .. })) {
+        let structural = actions.iter().any(|action| !matches!(action, Action::Activate { .. }));
+        if structural {
             self.dragged = true;
         }
+        // A double click on the title of a preview tab keeps it (ide.md 3): the window sends its show command without `preview`.
+        let mut keep_preview = view
+            .preview
+            .as_ref()
+            .filter(|tab| !structural && !view.is_tab_detached(tab))
+            .filter(|tab| {
+                let at = ui
+                    .input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary).then(|| input.pointer.interact_pos()).flatten());
+                at.is_some_and(|at| {
+                    ui.ctx().layer_id_at(at) == Some(output.response.layer_id)
+                        && output.sources.iter().any(|source| {
+                            matches!(&source.kind, SourceKind::Tab(pane) if pane.tab().as_ref() == Some(*tab)) && source.rect.contains(at)
+                        })
+                })
+            })
+            .cloned();
         let before = if moved { self.tabs_in_dock() } else { Vec::new() };
         let areas_before = moved.then(|| self.areas.note_sizes(self.workspace.layout()));
         for action in actions {
@@ -4448,8 +4465,9 @@ impl Ide {
                 && view.main.tab().as_ref() != Some(&tab)
                 && !view.is_tab_detached(&tab)
             {
-                // A click on the title of a tab in preview leaves it in preview (ide.md 3): an edit or a double click keeps it.
-                let reply = host.send(tab.show_command(), show_params(&tab, view.preview.as_ref() == Some(&tab)));
+                let kept = keep_preview.take_if(|preview| *preview == tab).is_some();
+                // A click on the title of a tab in preview leaves it in preview (ide.md 3); a double click keeps it.
+                let reply = host.send(tab.show_command(), show_params(&tab, !kept && view.preview.as_ref() == Some(&tab)));
                 self.asking_show = Some((tab, reply));
             }
             // Under the rules the dock was drawn with.
@@ -4457,6 +4475,10 @@ impl Ide {
             if areas::apply(Arc::make_mut(&mut self.workspace), action, rules).is_ok() {
                 self.prefs_changed = true;
             }
+        }
+        if let Some(tab) = keep_preview {
+            let reply = host.send(tab.show_command(), show_params(&tab, false));
+            self.asking_show = Some((tab, reply));
         }
         if let Some(before) = areas_before {
             self.areas.settle(Arc::make_mut(&mut self.workspace), &before);

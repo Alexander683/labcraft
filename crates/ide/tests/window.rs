@@ -526,6 +526,131 @@ fn a_preview_says_its_diamond_on_its_tab_before_the_dot_of_an_agent() {
     assert!(harness.query_all_by_label("helper").count() >= 2, "the tab of the kept one says its name, as the line of `Project` does");
 }
 
+/// The centre of the tab title with `label`, picked by `Role::Tab` (the pane behind it shares the name).
+fn tab_title(harness: &Harness<'_, State>, label: &str) -> egui::Pos2 {
+    harness.get(By::new().role(egui::accesskit::Role::Tab).label(label)).rect().center()
+}
+
+/// One primary click (press at `time`, release 20 ms later) at `at`.
+fn click_at_time(harness: &mut Harness<'_, State>, at: egui::Pos2, time: f64) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    harness.input_mut().time = Some(time);
+    harness.input_mut().events.extend([egui::Event::PointerMoved(at), button(true)]);
+    steps(harness, 1);
+    harness.input_mut().time = Some(time + 0.02);
+    harness.input_mut().events.push(button(false));
+    steps(harness, 1);
+}
+
+/// A real double click on `at`: two clicks 100 ms apart (inside egui's double-click window), each in its own frame so
+/// the first can show a tab behind another before the second keeps it.
+fn double_click_at(harness: &mut Harness<'_, State>, at: egui::Pos2) {
+    let now = harness.ctx.input(|input| input.time) + 0.5;
+    click_at_time(harness, at, now);
+    click_at_time(harness, at, now + 0.1);
+    steps(harness, 3);
+}
+
+/// ide.md 3 (#1538): a double click on the title of a preview tab keeps it, whether shown or behind another tab, for
+/// functions and types; a single click or two slow clicks leave the preview in preview.
+#[test]
+fn a_double_click_on_the_title_of_a_preview_tab_keeps_it() {
+    let mut harness = harness(fake());
+    harness.get_by_label("helper").click();
+    steps(&mut harness, 4);
+    let title = tab_title(&harness, "helper ◇");
+    double_click_at(&mut harness, title);
+    assert_eq!(harness.query_all_by_label("helper ◇").count(), 0, "the diamond goes when the preview is kept");
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.main.function.as_deref(), Some("helper"));
+    assert_eq!(view.preview, None);
+    // The next preview opens in a tab of its own instead of taking `helper`'s place.
+    harness.get_by_label("broken").click();
+    steps(&mut harness, 4);
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.opened, ["main", "helper", "broken"]);
+    assert_eq!(view.preview, Some(Opened::Function("broken".to_owned())));
+    // A double click on a tab that is not a preview does nothing.
+    let main_tab = tab_title(&harness, "main");
+    click_at(&mut harness, main_tab, Modifiers::NONE);
+    let before = harness.state().host.sent.borrow().len();
+    double_click_at(&mut harness, main_tab);
+    assert_eq!(harness.state().host.sent.borrow().len(), before, "double-clicking a kept tab sends nothing");
+}
+
+#[test]
+fn a_double_click_on_a_preview_tab_behind_another_shows_and_keeps_it() {
+    let mut harness = harness(fake());
+    harness.get_by_label("helper").click();
+    steps(&mut harness, 4);
+    let main_tab = tab_title(&harness, "main");
+    click_at(&mut harness, main_tab, Modifiers::NONE);
+    assert_eq!(harness.state().host.snapshot().view.main.function.as_deref(), Some("main"));
+    let title = tab_title(&harness, "helper ◇");
+    let now = harness.ctx.input(|input| input.time) + 0.5;
+    // First click shows the preview tab; second click within the double-click window keeps it.
+    click_at_time(&mut harness, title, now);
+    assert_eq!(harness.state().host.snapshot().view.main.function.as_deref(), Some("helper"));
+    assert_eq!(harness.state().host.snapshot().view.preview, Some(Opened::Function("helper".to_owned())));
+    click_at_time(&mut harness, title, now + 0.1);
+    steps(&mut harness, 3);
+    assert_eq!(harness.query_all_by_label("helper ◇").count(), 0, "the second click keeps the preview tab");
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.main.function.as_deref(), Some("helper"));
+    assert_eq!(view.preview, None);
+    harness.get_by_label("broken").click();
+    steps(&mut harness, 4);
+    assert_eq!(harness.state().host.snapshot().view.opened, ["main", "helper", "broken"]);
+}
+
+#[test]
+fn a_single_click_on_a_preview_tab_behind_another_leaves_it_in_preview() {
+    let mut harness = harness(fake());
+    harness.get_by_label("helper").click();
+    steps(&mut harness, 4);
+    let main_tab = tab_title(&harness, "main");
+    click_at(&mut harness, main_tab, Modifiers::NONE);
+    let title = tab_title(&harness, "helper ◇");
+    click_at(&mut harness, title, Modifiers::NONE);
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.main.function.as_deref(), Some("helper"));
+    assert_eq!(view.preview, Some(Opened::Function("helper".to_owned())));
+    assert!(harness.query_all_by_label("helper ◇").count() >= 1, "a single click leaves the diamond");
+}
+
+#[test]
+fn two_slow_clicks_on_a_preview_tab_leave_it_in_preview() {
+    let mut harness = harness(fake());
+    harness.get_by_label("helper").click();
+    steps(&mut harness, 4);
+    let title = tab_title(&harness, "helper ◇");
+    let now = harness.ctx.input(|input| input.time) + 0.5;
+    click_at_time(&mut harness, title, now);
+    click_at_time(&mut harness, title, now + 1.0);
+    steps(&mut harness, 3);
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.main.function.as_deref(), Some("helper"));
+    assert_eq!(view.preview, Some(Opened::Function("helper".to_owned())));
+    assert!(harness.query_all_by_label("helper ◇").count() >= 1, "two clicks further apart than a double click keep the diamond");
+}
+
+#[test]
+fn a_double_click_on_the_title_of_a_preview_tab_for_a_type_keeps_it() {
+    let mut harness = harness(fake_with(&[("/p/Volts.lct", VOLTS)]));
+    harness.get_by_label("type Volts").click();
+    steps(&mut harness, 4);
+    let title = tab_title(&harness, "Volts ◇");
+    double_click_at(&mut harness, title);
+    assert_eq!(harness.query_all_by_label("Volts ◇").count(), 0, "the diamond goes when the preview type is kept");
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.main.type_file.as_deref(), Some("Volts.lct"));
+    assert_eq!(view.preview, None);
+    harness.get_by_label("helper").click();
+    steps(&mut harness, 4);
+    let view = harness.state().host.snapshot().view;
+    assert_eq!(view.opened, [Opened::Function("main".to_owned()), Opened::Type("Volts.lct".to_owned()), Opened::Function("helper".to_owned())]);
+}
+
 /// `labcraft FILE` (cli.md 8): the function of the file in a tab that stays, as a double click opens it, even after a
 /// preview; a type in its tab too (#360); a file that is no function and no type of the project is said.
 #[test]

@@ -296,6 +296,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 && bound.as_ref().is_some_and(|name| node.body != 0 || !context.function_outputs.contains(name.as_str()));
             let end = graph::End::Node { node: index, terminal: rank };
             let group = leaving.get(&(node.body, end)).copied().filter(|_| !from.is_empty());
+            let part = of_arms.and(bound.as_deref()).map_or_else(String::new, |name| format!("yield {name}"));
             let port = Port {
                 x,
                 y,
@@ -332,7 +333,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 group,
                 style: style(terminal.family, node.body),
                 arm: String::new(),
-                part: String::new(),
+                part,
                 read: false,
                 fixed: (loop_body.is_some() || context.tabs.contains(&index))
                     && graph.outputs_at.get(&index).is_some_and(|fixed| fixed.contains_key(&rank)),
@@ -487,6 +488,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     (Edge::In | Edge::Range, false) if is_plain(caption) => format!("in {caption}"),
                     (Edge::Collect, true) if is_plain(caption) && !caption.contains(' ') => format!("collect {caption}"),
                     (Edge::Last, true) if is_plain(caption) && !caption.contains(' ') => format!("last {caption}"),
+                    (Edge::Yield, true) if is_plain(caption) && !caption.contains(' ') => format!("yield {caption}"),
                     // The `until` of a `for`, which it can lose (commands.md 9.10); a `loop` keeps its own.
                     (Edge::Until, true)
                         if of

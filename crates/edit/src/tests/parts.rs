@@ -1712,3 +1712,72 @@ fn a_carry_loses_its_type_only_when_that_changes_nothing() {
     let edited = apply_with(&each("x")).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(edited.texts.get(FILE), Some(&text(&each("x").replace("carry n: f64 = x", "carry n = x"))));
 }
+
+/// #1467: `structure.remove_part` with `yield y` removes an output of a `match`, a `handle` or an `events`, keeping the
+/// arm nodes, leaving `_ = …` with no `yield` when it was the last output, unwiring readers outside, dropping its
+/// `output` entry and moving the structure's `layout` entries to its new name or a label. Refused on unknown output or a loop.
+#[test]
+fn an_output_of_arms_goes_with_structure_remove_part() {
+    // 1. `match`: first of two (with layout entries following its name), second of two, and only one.
+    let two_match = "use core\n\nfn f(c: bool, x: f64) -> (b: f64) {\n    a, b = match c {\n        true => {\n            t = core.abs(x)\n            yield (t, x)\n        }\n        false => yield (x, 1.0)\n    }\n    d = core.add(a, a)\n}\n\nlayout {\n    node a at (80, 40)\n    output a.a at 72\n    output a.b at 120\n}\n";
+    gives(
+        two_match,
+        remove("a", "yield a"),
+        "use core\n\nfn f(c: bool, x: f64) -> (b: f64) {\n    b = match c {\n        true => {\n            t = core.abs(x)\n            yield x\n        }\n        false => yield 1.0\n    }\n    d = core.add()\n}\n\nlayout {\n    output b.b at 120\n    node b at (80, 40)\n}\n",
+    );
+    let after_first = "use core\n\nfn f(c: bool, x: f64) -> (b: f64) {\n    b = match c {\n        true => {\n            t = core.abs(x)\n            yield x\n        }\n        false => yield 1.0\n    }\n}\n\nlayout {\n    node b at (80, 40)\n    output b.b at 120\n}\n";
+    // Removing the only output (`b`, which also gave the function output): `_ = match`, no `yield`, arm node `t` stays,
+    // `output b.b` goes, and `node` follows a label.
+    gives(
+        after_first,
+        remove("b", "yield b"),
+        "use core\n\nfn f(c: bool, x: f64) -> (b: f64) {\n    #match_node: _ = match c {\n        true => {\n            t = core.abs(x)\n        }\n        false => {\n        }\n    }\n}\n\nlayout {\n    node #match_node at (80, 40)\n}\n",
+    );
+    // Removing the second output (`b`, keeping `a`):
+    gives(
+        "use core\n\nfn f(c: bool, x: f64) -> (a: f64) {\n    a, b = match c {\n        true => yield (x, 2.0)\n        false => yield (0.0, 1.0)\n    }\n}\n",
+        remove("a", "yield b"),
+        "use core\n\nfn f(c: bool, x: f64) -> (a: f64) {\n    a = match c {\n        true => yield x\n        false => yield 0.0\n    }\n}\n",
+    );
+
+    // 2. `handle` (including removing an `error` on the bottom line and removing the only output):
+    let two_handle = "fn f(e: error, x: f64) -> (y: f64) {\n    y, out_err = handle e {\n        ok => yield (x, none)\n        _(err) => yield (0.0, err)\n    }\n}\n";
+    gives(
+        two_handle,
+        remove("y", "yield out_err"),
+        "fn f(e: error, x: f64) -> (y: f64) {\n    y = handle e {\n        ok => yield x\n        _(err) => yield 0.0\n    }\n}\n",
+    );
+    gives(
+        "fn f(e: error, x: f64) -> () {\n    y = handle e {\n        ok => yield x\n        _(err) => yield 0.0\n    }\n}\n",
+        remove("y", "yield y"),
+        "fn f(e: error, x: f64) -> () {\n    _ = handle e {\n        ok => {\n        }\n        _(err) => {\n        }\n    }\n}\n",
+    );
+
+    // 3. `events`: removing the first of two, the second, and the only output.
+    let two_events = "fn f(a: notifier<f64>, b: notifier<f64>) -> () {\n    u, v = events {\n        a(x) => yield (x, 1.0)\n        b(y) => yield (0.0, y)\n    }\n}\n";
+    gives(
+        two_events,
+        remove("u", "yield u"),
+        "fn f(a: notifier<f64>, b: notifier<f64>) -> () {\n    v = events {\n        a(x) => yield 1.0\n        b(y) => yield y\n    }\n}\n",
+    );
+    gives(
+        two_events,
+        remove("u", "yield v"),
+        "fn f(a: notifier<f64>, b: notifier<f64>) -> () {\n    u = events {\n        a(x) => yield x\n        b(y) => yield 0.0\n    }\n}\n",
+    );
+    gives(
+        "fn f(a: notifier<f64>, b: notifier<f64>) -> () {\n    u = events {\n        a(x) => yield x\n        b(y) => yield y\n    }\n}\n",
+        remove("u", "yield u"),
+        "fn f(a: notifier<f64>, b: notifier<f64>) -> () {\n    _ = events {\n        a(x) => {\n        }\n        b(y) => {\n        }\n    }\n}\n",
+    );
+
+    // 4. Refusals: unknown output, output on a structure that gives nothing, and `yield y` on a loop.
+    refused(two_match, remove("a", "yield nope"), "edit.unknown", "part");
+    refused(
+        "fn f(c: bool) -> () {\n    #m: _ = match c {\n        true => {\n        }\n        false => {\n        }\n    }\n}\n",
+        remove("#m", "yield y"),
+        "edit.unknown",
+        "part",
+    );
+    refused(LOOP, remove("#l", "yield n"), "params.invalid", "structure");
+}

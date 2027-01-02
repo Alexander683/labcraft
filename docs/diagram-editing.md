@@ -720,10 +720,10 @@ structure selected:
   name of that input, numbered when taken (N-14). What the input held is replaced, by the rules of a wire drawn back (2.4). The edge of a
   structure inside another that the input is not in takes nothing. An `after:` asks nothing. By clicks, a click on the edge does the same (2.7),
   and the bends are left out.
-- **Removing a part.** "Remove carry `x`", "Remove clause `x`", "Remove collect `y`", "Remove last `y`", in the context menu of its
+- **Removing a part.** "Remove carry `x`", "Remove clause `x`", "Remove collect `y`", "Remove last `y`", "Remove output `y`", in the context menu of its
   terminal or of its square, a carry on either edge: `structure.remove_part`. Delete on the square does the same; on the
   terminal, it removes only what it holds (its wires, its constant). The only clause of a `for` stays, and its entry is greyed.
-  An output of a `match`, a `handle` or an `events` has no such command: Delete on its square removes nothing, and the status bar says so.
+  An output bound to `_` has no name, so Delete removes nothing and the status bar says so.
 - **Changing how a loop takes a value out.** The context menu of the terminal of a carry on the right edge, where its
   `next` comes, of a `collect` or of a `last` ([5.1](visual-notation.md)) offers the other two: "Make it a carry", "Make it a
   collect", "Make it a last" (`structure.set_passage`); that of a carry on the left edge, where its initial value enters,

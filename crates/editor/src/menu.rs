@@ -178,6 +178,7 @@ entries! {
     RemoveClause,
     RemoveCollect,
     RemoveLast,
+    RemoveOutput,
     ContinueOnError,
     Parallel,
     // The frame of the function and its terminals.
@@ -775,7 +776,7 @@ impl Around<'_> {
     fn square_menu(&self, at: usize) -> Vec<Vec<Item>> {
         let Some(placed) = self.drawing.ports.get(at).and_then(|port| port.placed) else { return Vec::new() };
         let mut own = PartsMenu::of(self.drawing, placed, None, Some(at), &|_| true).map(|parts| parts.of_the_part()).unwrap_or_default();
-        let removes = [Entry::RemoveCarry, Entry::RemoveClause, Entry::RemoveCollect, Entry::RemoveLast];
+        let removes = [Entry::RemoveCarry, Entry::RemoveClause, Entry::RemoveCollect, Entry::RemoveLast, Entry::RemoveOutput];
         own.iter_mut().filter(|item| removes.contains(&item.entry)).for_each(|item| item.key = Keyed::Of(Entry::Delete));
         let outside = crate::parts::output_outside(self.drawing, at).unwrap_or(at);
         if let (Ok(square), Some(port)) = (crate::edge::square_named(self.drawing, at), self.drawing.ports.get(outside)) {

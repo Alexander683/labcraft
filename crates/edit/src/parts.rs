@@ -726,6 +726,7 @@ enum Part {
     Carry(String),
     In(String),
     Gather(Gather, String),
+    Yield(String),
     /// The `until` of a `for` (0.7.0).
     Until,
 }
@@ -745,6 +746,9 @@ fn part_of(text: &str) -> Part {
         if let Some(name) = text.strip_prefix(gather.word()).and_then(|rest| rest.strip_prefix(' ')) {
             return Part::Gather(gather, name.trim().to_owned());
         }
+    }
+    if let Some(name) = text.strip_prefix("yield ") {
+        return Part::Yield(name.trim().to_owned());
     }
     Part::Arm(text.to_owned())
 }
@@ -899,6 +903,21 @@ pub(crate) fn remove_part(edit: &mut Edit, judge: &dyn Judge, structure: &str, p
             remove_target(edit, &mut now, index)?;
             put_back(edit, &loc, now)?;
         }
+        Part::Yield(text) => {
+            let (index, output) = yield_named(edit, &statement, structure, &text)?;
+            let outer: Vec<Value> =
+                values.iter().filter(|value| matches!(&value.bound, Bound::Line(at, i) if *at == loc && *i == index)).cloned().collect();
+            take_values_out(edit, judge, &outer, &[], "part")?;
+            gone.insert(output);
+            let mut now = scope::statement(edit.body_function()?, &loc).cloned().ok_or_else(|| EditError::internal("a structure that went"))?;
+            for arm in arms_of(&mut now, structure)? {
+                if index < arm.yields.values.len() {
+                    arm.yields.values.remove(index);
+                }
+            }
+            remove_target(edit, &mut now, index)?;
+            put_back(edit, &loc, now)?;
+        }
         Part::Until => {
             let mut now = statement;
             let holder = crate::wire::statement_node(&now);
@@ -1001,6 +1020,33 @@ fn gather_named(edit: &Edit, statement: &Statement, structure: &str, gather: Gat
         return Err(EditError::new("edit.unknown", format!("`{}` has no `{word}` of output `{}`", shown(structure), crate::cut(text)))
             .of("part")
             .expecting(gathered.iter().map(|(_, kind, name)| format!("{} {}", kind.word(), edit.text(*name))).collect()));
+    };
+    Ok((index, output))
+}
+
+/// The output of a `match`, a `handle` or an `events` that `text` names: its index among the outputs of the structure, and
+/// its name.
+fn yield_named(edit: &Edit, statement: &Statement, structure: &str, text: &str) -> Result<(usize, Name), EditError> {
+    let mut held = statement.clone();
+    arms_of(&mut held, structure)?;
+    let StatementKind::Binding { targets, value } = &statement.kind else { return Err(EditError::internal("a structure that is not one")) };
+    let named: Vec<(usize, Name)> = if value.gives_nothing() {
+        Vec::new()
+    } else {
+        targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| match target {
+                Target::Name(_, name) => Some((index, *name)),
+                Target::Skip(_) | Target::Next(..) => None,
+            })
+            .collect()
+    };
+    let found = edit.names.find(text).and_then(|name| named.iter().find(|(_, found)| *found == name));
+    let Some(&(index, output)) = found else {
+        return Err(EditError::new("edit.unknown", format!("`{}` has no output `{}`", shown(structure), crate::cut(text)))
+            .of("part")
+            .expecting(named.iter().map(|(_, name)| format!("yield {}", edit.text(*name))).collect()));
     };
     Ok((index, output))
 }
@@ -1119,7 +1165,7 @@ pub(crate) fn set_passage(
             }
             Some(gather_into_carry(edit, judge, &loc, &statement, structure, gather, &text, holder)?)
         }
-        (Part::Arm(_) | Part::In(_) | Part::Until, _) => {
+        (Part::Arm(_) | Part::In(_) | Part::Yield(_) | Part::Until, _) => {
             return Err(EditError::invalid(
                 "part",
                 "only a carry, a `collect` or a `last` changes how the loop takes it out: `carry x`, `collect y`, `last y`",

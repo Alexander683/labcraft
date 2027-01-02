@@ -986,7 +986,7 @@
 	Remove a library from `dependencies`	Retirer une bibliothèque de `dependencies`
 	Remove a value of a variadic parameter or an element of an array	Retirer une valeur d’un paramètre variadique ou un élément d’un tableau
 	Remove a wire, and its entry of layout	Retirer un wire et son entrée de layout
-	Remove an arm, a carry, a clause, a collect, a last or the until of a structure	Retirer un arm, un carry, une clause, un collect, un last ou le until d’une structure
+	Remove an arm, a carry, a clause, a collect, a last, an output or the until of a structure	Retirer un arm, un carry, une clause, un collect, un last, une sortie ou le until d’une structure
 	Remove an input or an output of a function, and its wires	Retirer une entrée ou une sortie d’une fonction, et ses wires
 	Remove arm `{name}`	Retirer l’arm `{name}`
 	Remove carry `{name}`	Retirer le carry `{name}`
@@ -997,6 +997,7 @@
 	Remove fixed positions so that the automatic placement arranges them	Retirer les positions fixées pour que le placement automatique les réorganise
 	Remove last `{name}`	Retirer le last `{name}`
 	Remove member	Retirer un membre
+	Remove output `{name}`	Retirer la sortie `{name}`
 	Remove part	Retirer une partie
 	Remove terminal	Retirer un terminal
 	Remove the `terminals` and `outline` sections of the block	Retirer les sections `terminals` et `outline` du bloc
@@ -1623,7 +1624,6 @@
 	`{name:ide.format_file}`, in the view `Text`, writes the file in its usual form.	`{name:ide.format_file}`, dans la vue `Texte`, écrit le fichier sous sa forme habituelle.
 	`{name}` enters as it is: Delete removes nothing	`{name}` entre tel quel : Suppr ne supprime rien
 	`{name}` holds your old layout and recent projects: the file did not read as TOML, and was moved aside in `{folder}`	`{name}` contient l’ancienne disposition et les projets récents : le fichier ne se lit pas comme du TOML, et il a été mis de côté dans `{folder}`
-	`{name}` is an output: Delete does not remove it	`{name}` est une sortie : Suppr ne la supprime pas
 	`{name}` is not JSON: {error}	`{name}` n’est pas du JSON : {error}
 	`{name}` is required	`{name}` est obligatoire
 	`{node}` has no input `{input}`: Delete takes it away	`{node}` n’a pas d’entrée `{input}` : Suppr la retire

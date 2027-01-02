@@ -186,7 +186,7 @@ fn an_output_keeps_its_room_and_escape_puts_it_back() {
     assert_eq!(text_of(&harness, PATH), before, "a click");
 }
 
-/// Delete on the square of an output of a loop takes its entry with it; no command removes that of an arm, which stays, and the status bar says so.
+/// Delete on the square of an output of any structure takes the output and its entry with it.
 #[test]
 fn delete_takes_the_entry_with_the_output_of_a_loop() {
     for (name, one, two) in EACH {
@@ -197,12 +197,7 @@ fn delete_takes_the_entry_with_the_output_of_a_loop() {
         steps(&mut harness, 2);
         harness.key_press(Key::Delete);
         steps(&mut harness, 4);
-        if ["for", "loop"].contains(&name) {
-            assert_eq!(text_of(&harness, PATH), placed(one, &[FIRST]), "{name}");
-        } else {
-            assert_eq!(text_of(&harness, PATH), before, "{name}");
-            assert!(says(&harness, "`w2` is an output: Delete does not remove it"), "{name}");
-        }
+        assert_eq!(text_of(&harness, PATH), placed(one, &[FIRST]), "{name}");
     }
 }
 

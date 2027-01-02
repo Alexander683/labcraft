@@ -146,9 +146,14 @@ fn delete_on_a_square_removes_its_part() {
     assert!(why(&drawn, middle(&drawn, "v")).contains("only clause"));
     assert!(why(&drawn, middle(&drawn, "k")).starts_with("`k` enters as it is"));
     let arms = drawing(ARMS, &ViewState::default());
-    let mut said: Vec<String> = squares(&arms).into_iter().map(|at| why(&arms, at)).collect();
-    said.sort();
-    assert!(said[0].starts_with("`k` enters as it is") && said[1].starts_with("`y` is an output"), "{said:?}");
+    let output_y = arms.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.value == "y").unwrap();
+    let y_square = fields::units(output_y.square.unwrap()).center();
+    let k_square = squares(&arms).into_iter().find(|&at| at != y_square).unwrap();
+    assert_eq!(removed(&arms, y_square).unwrap(), ("y".to_owned(), "yield y".to_owned()));
+    assert!(why(&arms, k_square).starts_with("`k` enters as it is"));
+    let unnamed_arms = drawing(&ARMS.replace("-> (y: f64)", "-> ()").replace("    y = match", "    #m: _ = match"), &ViewState::default());
+    let unnamed_out = unnamed_arms.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some()).unwrap();
+    assert!(why(&unnamed_arms, fields::units(unnamed_out.square.unwrap()).center()).starts_with("This output has no name"));
     // A `collect` whose output is `_`: no command names it (commands.md 6.7).
     let unnamed = drawing(&LOOP.replace("n, m, all, top", "n, m, _, top").replace("all: [f64], ", ""), &ViewState::default());
     let (_, last) = inside(&unnamed, "top");
@@ -280,10 +285,19 @@ fn the_menu_of_a_square_is_that_of_its_part() {
         [Entry::MakeCarry, Entry::MakeLast, Entry::RemovePlace, Entry::RemoveCollect]
     );
     let arms = drawing(ARMS, &ViewState::default());
-    for at in squares(&arms) {
-        let (_, menu) = menus::right_clicked(&arms, at);
-        assert!(menu[0].is_empty() && menu[1][0].entry == Entry::OfNode, "{menu:?}");
-    }
+    let output_y = arms.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.value == "y").unwrap();
+    let y_square = fields::units(output_y.square.unwrap()).center();
+    let k_square = squares(&arms).into_iter().find(|&at| at != y_square).unwrap();
+    let (_, k_menu) = menus::right_clicked(&arms, k_square);
+    assert!(k_menu[0].is_empty() && k_menu[1][0].entry == Entry::OfNode, "{k_menu:?}");
+    let (_, y_menu) = menus::right_clicked(&arms, y_square);
+    let y_own: Vec<(Entry, Option<Entry>)> = y_menu[0].iter().map(|line| (line.entry, line.key)).collect();
+    assert_eq!(y_own, [(Entry::RemoveOutput, Some(Entry::Delete))], "{y_own:?}");
+    let (_, y_term_menu) = menus::right_clicked(&arms, wiring::centre(output_y));
+    assert!(
+        y_term_menu[0].iter().any(|line| line.entry == Entry::RemoveOutput && line.value == "y" && line.key != Some(Entry::Delete)),
+        "terminal menu must offer Remove output without Delete shortcut: {y_term_menu:?}"
+    );
 }
 
 /// A `collect` and a `last` that their lines name: a line added above moves both, so that the name of the one is now the other's. A

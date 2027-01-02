@@ -312,7 +312,9 @@ pub fn palette_entries(keymap: &Keymap, project: bool, offers: &Offers) -> Vec<E
             .collect();
         let said = table::row_of(command.id).map_or_else(|| table::of_registry(command), |row| (row.name(), row.says()));
         let english = kit_i18n::in_english(|| table::name(command.id)).to_owned();
-        entries.push(Entry { english, params, ..named(&CommandRef::new(command.id), said, state) });
+        // `New library…`: the field in the tree of `Project`, which says why a name cannot be as it is typed (ide.md 4).
+        let asks = command.id == "library.create";
+        entries.push(Entry { english, params, asks, ..named(&CommandRef::new(command.id), said, state) });
     }
     entries
 }
@@ -320,6 +322,7 @@ pub fn palette_entries(keymap: &Keymap, project: bool, offers: &Offers) -> Vec<E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use labcraft_engine::view::{Opened, VIEWS_OF_A_FUNCTION, views_of};
 
     const DESKTOP: Offers = Offers {
         ai: true,
@@ -330,7 +333,7 @@ mod tests {
         hardware: true,
         updates: true,
         tab_shown: true,
-        type_shown: false,
+        views: VIEWS_OF_A_FUNCTION,
         back: true,
         forward: true,
         no_export: None,
@@ -364,7 +367,7 @@ mod tests {
         assert_eq!(of("Left area", "view.toggle_area"), (serde_json::json!({ "area": "left" }), Some("Ctrl+B".to_owned())));
         of("Text beside the diagram", "view.set_view");
         assert!(!entries.iter().any(|entry| entry.label == "Type"), "the tab of a function has no form");
-        let of_a_type = palette_entries(&keymap, true, &Offers { type_shown: true, ..DESKTOP });
+        let of_a_type = palette_entries(&keymap, true, &Offers { views: views_of(&Opened::Type(String::new())), ..DESKTOP });
         assert!(of_a_type.iter().any(|entry| entry.label == "Type") && !of_a_type.iter().any(|entry| entry.label == "Diagram"));
     }
 

@@ -67,9 +67,9 @@ fn has_until(drawing: &Drawing, placed: usize) -> bool {
     drawing.placed.get(placed).is_some_and(|node| drawing.ports.iter().any(|port| node.holds.contains(&port.body) && port.part == "until"))
 }
 
-/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is: that terminal, or
-/// the one inside of its square when it is the one outside, the initial value of a carry or the output of a `collect`, which
-/// names no part (notation 5.1).
+/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is: that terminal
+/// (an output of a `match`, a `handle` or an `events`, or a terminal inside a loop), or the one inside of its square when it
+/// is the one outside, the initial value of a carry or the output of a `collect`, which names no part (notation 5.1).
 pub(crate) fn terminal_of_a_part(drawing: &Drawing, placed: usize, port: usize) -> Option<&Port> {
     let found = drawing.ports.get(port).filter(|found| found.placed == Some(placed))?;
     Some(found).filter(|found| !found.part.is_empty()).or_else(|| drawing.ports.get(found.facing?).filter(|other| !other.part.is_empty()))
@@ -101,8 +101,10 @@ pub(crate) fn removed_by_its_square(drawing: &Drawing, port: usize) -> Option<Re
     Some(match menu.part {
         Some(_) if menu.only_clause => Err(the_only_clause()),
         Some(part) => Ok((menu.structure, part)),
-        None if is_of_a_loop(drawing, found) && gives_an_output(drawing, found) => Err(no_name()),
-        None if gives_an_output(drawing, found) => Err(says!("`{name}` is an output: Delete does not remove it", name)),
+        None if found.caption.starts_with("next ") && gives_an_output(drawing, found) => {
+            Err(says!("`{name}` feeds the `next` of a loop: Delete removes nothing", name))
+        }
+        None if gives_an_output(drawing, found) => Err(no_name()),
         None => Err(says!("`{name}` enters as it is: Delete removes nothing", name)),
     })
 }
@@ -155,6 +157,7 @@ pub(crate) fn square_kind(drawing: &Drawing, port: usize) -> Option<Said> {
     let part = found.placed.and_then(|placed| terminal_of_a_part(drawing, placed, port)).map(|found| found.part.as_str());
     Some(match part.and_then(|part| part.split_once(' ')) {
         Some(("in", name)) => says!("clause {name}", name),
+        Some(("yield", name)) => says!("output {name}", name),
         Some((kind, name)) => Said::as_it_is(format!("{kind} {name}")),
         None if gives_an_output(drawing, found) => says!("output {name}", name = &found.caption),
         None => says!("outer value {name}", name = &found.caption),
@@ -309,11 +312,19 @@ impl PartsMenu {
         items
     }
 
-    /// The entries of the part that the terminal right-clicked stands for, a carry, a clause, a `collect`, a `last`, the
-    /// `until`, or of the notch of a value on a loop: what it can become, its type, "Remove …".
+    /// The entries of the part that the terminal right-clicked stands for, a carry, a clause, a `collect`, a `last`, a
+    /// `yield`, the `until`, or of the notch of a value on a loop: what it can become, its type, "Remove …".
     pub fn of_the_part(&self) -> Vec<Item> {
-        let Shape::Loop { each, parallel, continue_on_error, .. } = &self.shape else { return Vec::new() };
         let structure = || self.structure.clone();
+        let Shape::Loop { each, parallel, continue_on_error, .. } = &self.shape else {
+            return match self.part.as_deref().and_then(|part| part.strip_prefix("yield ")) {
+                Some(name) => {
+                    let remove = Does::Intent(Intent::RemovePart { structure: structure(), part: format!("yield {name}") });
+                    vec![Item::new(Entry::RemoveOutput, remove).of(name)]
+                }
+                None => Vec::new(),
+            };
+        };
         let stops = self.error && !each && !continue_on_error;
         let mut items = Vec::new();
         if let Some(Inline { carry, why }) = &self.inline {

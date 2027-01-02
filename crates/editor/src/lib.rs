@@ -673,7 +673,7 @@ pub struct OfNode {
     /// Its name in the node (`high`): that of the parameter, for each value of one that takes several.
     pub terminal: String,
     pub input: bool,
-    /// The part of a loop that it stands for, or that its square is, as [`Port::part`] names it (`carry x`, `in x`).
+    /// The part of a structure that it stands for, or that its square is, as [`Port::part`] names it (`carry x`, `in x`, `yield y`).
     pub part: Option<String>,
 }
 

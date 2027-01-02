@@ -436,6 +436,7 @@ fn entry_name(entry: Entry) -> Named {
         Entry::RemoveClause => Own(en!("Remove clause `{name}`")),
         Entry::RemoveCollect => Own(en!("Remove collect `{name}`")),
         Entry::RemoveLast => Own(en!("Remove last `{name}`")),
+        Entry::RemoveOutput => Own(en!("Remove output `{name}`")),
         Entry::ContinueOnError => Command(keys::CONTINUE_ON_ERROR),
         Entry::Parallel => Command(keys::PARALLEL),
         Entry::Default => Own(en!("Default…")),

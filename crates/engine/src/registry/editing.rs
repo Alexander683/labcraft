@@ -1816,13 +1816,13 @@ pub(super) fn catalog() -> Vec<Command> {
         editing(
             "structure.remove_part",
             "Remove part",
-            "Remove an arm, a carry, a clause, a collect, a last or the until of a structure",
-            "Removes one part of a structure, with what it holds. `part` is an arm (by its patterns, by its source for an `events`), `carry x`, `in x`, `collect y`, `last y`, or `until` of a `for`, which a `loop` keeps. The inputs that it fed become unwired, or get a hole. The last arm of a `match`, `handle` or `events` and the last clause of a `for` are `params.invalid`: delete the structure.",
+            "Remove an arm, a carry, a clause, a collect, a last, an output or the until of a structure",
+            "Removes one part of a structure, with what it holds. `part` is an arm (by its patterns, by its source for an `events`), `carry x`, `in x`, `collect y`, `last y`, `yield y` (`y` is an output of a `match`, a `handle` or an `events`), or `until` of a `for`, which a `loop` keeps. The inputs that it fed become unwired, or get a hole. The last arm of a `match`, `handle` or `events` and the last clause of a `for` are `params.invalid`: delete the structure.",
             object(
                 &[
                     ("file", string(FILE)),
                     ("structure", string("The structure.")),
-                    ("part", string("The part: an arm by its patterns, `carry x`, `in x`, `collect y`, `last y` or `until`.")),
+                    ("part", string("The part: an arm by its patterns, `carry x`, `in x`, `collect y`, `last y`, `yield y` or `until`.")),
                     ("expected_revision", revision()),
                 ],
                 &["file", "structure", "part"],

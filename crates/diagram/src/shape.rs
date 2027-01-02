@@ -956,7 +956,8 @@ pub struct Port {
     /// How a wire from it is drawn, in the style of its family (notation 4.1).
     pub style: WireStyle,
     /// The part of a structure that this terminal of its frame stands for, as `structure.remove_part` names it
-    /// (`carry x`, `in x`, `collect y`, `until` of a `for`); empty for another terminal.
+    /// (`carry x`, `in x`, `collect y`, `last y`, `until` of a loop, or `yield y` of a `match`, a `handle` or an `events`);
+    /// empty for another terminal.
     #[cfg_attr(feature = "serde", serde(default))]
     pub part: String,
     /// For a value that a frame gives its body (a carry, an `in` clause, an input of the function): whether a wire

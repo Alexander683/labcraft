@@ -513,7 +513,7 @@ there ([ide.md](ide.md) 3 and 4).
 | Space | Quick insertion (below) |
 | Ctrl+Shift+P | The command palette |
 | F1 | The help of what is selected, with the keyboard; again, the keyboard back on the canvas ([ide.md](ide.md) 4) |
-| Delete, Backspace | Deletes the selection: `node.delete` for nodes, `wire.disconnect` for wires, `input.clear_constant` for a constant on its terminal, one step. On a terminal, it removes what the terminal holds (its wires, those of its value in the structures that it enters too, its constant; the element that the argument of an element parameter names, which leaves the hole `?`, `input.set_element`, #525); on a square on the edge of a loop, the part that it is (`structure.remove_part`), and on that of a value that passes as it is, or of a `collect` or a `last` whose output is `_`, nothing, and the status bar says why; on a value of a variadic parameter or an element of an array (but the only one) in focus, the value itself, with its wire or its constant (`input.remove_value`, #419); an input or an output of the function itself is removed only by `Delete` in its context menu (`signature.remove`) |
+| Delete, Backspace | Deletes the selection: `node.delete` for nodes, `wire.disconnect` for wires, `input.clear_constant` for a constant on its terminal, one step. On a terminal, it removes what the terminal holds (its wires, those of its value in the structures that it enters too, its constant; the element that the argument of an element parameter names, which leaves the hole `?`, `input.set_element`, #525); on a square on the edge of a structure, the part that it is (`structure.remove_part`: a carry, a clause, a `collect`, a `last`, or an output of a `match`, a `handle` or an `events`), and on that of a value that passes as it is, or of an output bound to `_` or `next`, nothing, and the status bar says why; on a value of a variadic parameter or an element of an array (but the only one) in focus, the value itself, with its wire or its constant (`input.remove_value`, #419); an input or an output of the function itself is removed only by `Delete` in its context menu (`signature.remove`) |
 | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D | Copy, cut, paste, duplicate (below) |
 | Ctrl+Z; Ctrl+Y, Ctrl+Shift+Z | Undo; redo ([commands.md](commands.md), 9.1) |
 | Ctrl+S | `Save`: every change is written as it is made, so it writes nothing, and the status bar says so for a few seconds *(proposed)*; a field in place that is open is entered first, as on Enter; in the view `Text`, it writes the text typed at once, without waiting for the pause ([ide.md](ide.md) 2) |
@@ -720,10 +720,10 @@ structure selected:
   name of that input, numbered when taken (N-14). What the input held is replaced, by the rules of a wire drawn back (2.4). The edge of a
   structure inside another that the input is not in takes nothing. An `after:` asks nothing. By clicks, a click on the edge does the same (2.7),
   and the bends are left out.
-- **Removing a part.** "Remove carry `x`", "Remove clause `x`", "Remove collect `y`", "Remove last `y`", in the context menu of its
+- **Removing a part.** "Remove carry `x`", "Remove clause `x`", "Remove collect `y`", "Remove last `y`", "Remove output `y`", in the context menu of its
   terminal or of its square, a carry on either edge: `structure.remove_part`. Delete on the square does the same; on the
   terminal, it removes only what it holds (its wires, its constant). The only clause of a `for` stays, and its entry is greyed.
-  An output of a `match`, a `handle` or an `events` has no such command: Delete on its square removes nothing, and the status bar says so.
+  An output bound to `_` has no name, so Delete removes nothing and the status bar says so.
 - **Changing how a loop takes a value out.** The context menu of the terminal of a carry on the right edge, where its
   `next` comes, of a `collect` or of a `last` ([5.1](visual-notation.md)) offers the other two: "Make it a carry", "Make it a
   collect", "Make it a last" (`structure.set_passage`); that of a carry on the left edge, where its initial value enters,

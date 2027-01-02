@@ -154,6 +154,20 @@ fn delete_on_a_square_removes_its_part() {
     let unnamed_arms = drawing(&ARMS.replace("-> (y: f64)", "-> ()").replace("    y = match", "    #m: _ = match"), &ViewState::default());
     let unnamed_out = unnamed_arms.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some()).unwrap();
     assert!(why(&unnamed_arms, fields::units(unnamed_out.square.unwrap()).center()).starts_with("This output has no name"));
+    // An output bound to `next s` feeds the carry of a loop: Delete removes nothing, without telling the user to name it.
+    let next_arms = drawing(
+        "labcraft 1\n\nfn main(xs: [f64], c: bool) -> (s: f64) {\n    s = for v in xs, carry s = 0.0 {\n        #step: next s = match c {\n            true => yield v\n            false => yield s\n        }\n    }\n}\n",
+        &ViewState::default(),
+    );
+    let next_out = next_arms.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.caption == "next s").unwrap();
+    assert_eq!(why(&next_arms, fields::units(next_out.square.unwrap()).center()), "`next s` feeds the `next` of a loop: Delete removes nothing");
+    // An error on the bottom line of a `handle`: Delete removes that output too.
+    let bottom_err = drawing(
+        "labcraft 1\n\nfn main(e: error, x: f64) -> (y: f64) {\n    y, out_err = handle e {\n        ok => yield (x, none)\n        _(err) => yield (0.0, err)\n    }\n}\n",
+        &ViewState::default(),
+    );
+    let err_out = bottom_err.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.value == "out_err").unwrap();
+    assert_eq!(removed(&bottom_err, fields::units(err_out.square.unwrap()).center()).unwrap(), ("y".to_owned(), "yield out_err".to_owned()));
     // A `collect` whose output is `_`: no command names it (commands.md 6.7).
     let unnamed = drawing(&LOOP.replace("n, m, all, top", "n, m, _, top").replace("all: [f64], ", ""), &ViewState::default());
     let (_, last) = inside(&unnamed, "top");

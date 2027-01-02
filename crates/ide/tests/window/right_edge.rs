@@ -186,9 +186,10 @@ fn an_output_keeps_its_room_and_escape_puts_it_back() {
     assert_eq!(text_of(&harness, PATH), before, "a click");
 }
 
-/// Delete on the square of an output of any structure takes the output and its entry with it.
+/// Delete on the square of an output of any structure takes the output and its entry with it, and undo gives the file
+/// back byte for byte.
 #[test]
-fn delete_takes_the_entry_with_the_output_of_a_loop() {
+fn delete_takes_the_entry_with_the_output_of_a_structure() {
     for (name, one, two) in EACH {
         let before = placed(two, &[FIRST, "output out.w2 at 152"]);
         let mut harness = window(&before);
@@ -198,7 +199,27 @@ fn delete_takes_the_entry_with_the_output_of_a_loop() {
         harness.key_press(Key::Delete);
         steps(&mut harness, 4);
         assert_eq!(text_of(&harness, PATH), placed(one, &[FIRST]), "{name}");
+        undo(&mut harness);
+        assert_eq!(text_of(&harness, PATH), before, "{name}, undo");
     }
+}
+
+/// Delete on the square of the error on the bottom line of a `handle` removes it, and undo gives the file back byte for byte.
+#[test]
+fn delete_takes_the_error_on_the_bottom_line() {
+    let one =
+        "    out = handle e {\n        ok => {\n            w = core.neg(x)\n            yield w\n        }\n        _(err) => yield x\n    }\n";
+    let two = "    out, out_err = handle e {\n        ok => {\n            w = core.neg(x)\n            yield (w, none)\n        }\n        _(err) => yield (x, err)\n    }\n";
+    let before = placed(two, &[FIRST]);
+    let mut harness = window(&before);
+    let at = square(&harness, "out_err");
+    click_at(&mut harness, at, Modifiers::NONE);
+    steps(&mut harness, 2);
+    harness.key_press(Key::Delete);
+    steps(&mut harness, 4);
+    assert_eq!(text_of(&harness, PATH), placed(one, &[FIRST]));
+    undo(&mut harness);
+    assert_eq!(text_of(&harness, PATH), before, "undo");
 }
 
 /// A drag from `from` to `to` that Escape ends before the drop.

@@ -67,9 +67,9 @@ fn has_until(drawing: &Drawing, placed: usize) -> bool {
     drawing.placed.get(placed).is_some_and(|node| drawing.ports.iter().any(|port| node.holds.contains(&port.body) && port.part == "until"))
 }
 
-/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is: that terminal, or
-/// the one inside of its square when it is the one outside, the initial value of a carry or the output of a `collect`, which
-/// names no part (notation 5.1).
+/// The terminal of the frame of the structure `placed` that stands for a part, where its terminal `port` is: that terminal
+/// (an output of a `match`, a `handle` or an `events`, or a terminal inside a loop), or the one inside of its square when it
+/// is the one outside, the initial value of a carry or the output of a `collect`, which names no part (notation 5.1).
 pub(crate) fn terminal_of_a_part(drawing: &Drawing, placed: usize, port: usize) -> Option<&Port> {
     let found = drawing.ports.get(port).filter(|found| found.placed == Some(placed))?;
     Some(found).filter(|found| !found.part.is_empty()).or_else(|| drawing.ports.get(found.facing?).filter(|other| !other.part.is_empty()))
@@ -101,6 +101,9 @@ pub(crate) fn removed_by_its_square(drawing: &Drawing, port: usize) -> Option<Re
     Some(match menu.part {
         Some(_) if menu.only_clause => Err(the_only_clause()),
         Some(part) => Ok((menu.structure, part)),
+        None if found.caption.starts_with("next ") && gives_an_output(drawing, found) => {
+            Err(says!("`{name}` feeds the `next` of a loop: Delete removes nothing", name))
+        }
         None if gives_an_output(drawing, found) => Err(no_name()),
         None => Err(says!("`{name}` enters as it is: Delete removes nothing", name)),
     })

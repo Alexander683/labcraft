@@ -1623,6 +1623,7 @@
 	`{input}` is an element, and is read as a value	`{input}` est un élément, et se lit comme une valeur
 	`{name:ide.format_file}`, in the view `Text`, writes the file in its usual form.	`{name:ide.format_file}`, dans la vue `Texte`, écrit le fichier sous sa forme habituelle.
 	`{name}` enters as it is: Delete removes nothing	`{name}` entre tel quel : Suppr ne supprime rien
+	`{name}` feeds the `next` of a loop: Delete removes nothing	`{name}` alimente le `next` d’une boucle : Suppr ne supprime rien
 	`{name}` holds your old layout and recent projects: the file did not read as TOML, and was moved aside in `{folder}`	`{name}` contient l’ancienne disposition et les projets récents : le fichier ne se lit pas comme du TOML, et il a été mis de côté dans `{folder}`
 	`{name}` is not JSON: {error}	`{name}` n’est pas du JSON : {error}
 	`{name}` is required	`{name}` est obligatoire

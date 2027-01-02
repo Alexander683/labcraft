@@ -5880,7 +5880,8 @@ impl Ide {
             self.send_edit(host, view, function, "wire.disconnect", json!({ "wire": wire }));
             return;
         }
-        // The square selected: the carry, the clause, the `collect` or the `last` that it is (notation 2.6).
+        // The square selected: the carry, the clause, the `collect`, the `last`, or the output of a `match`, a `handle`
+        // or an `events` that it is (notation 2.6).
         if selection.is_empty()
             && let Some(removed) = drawn.canvas.square_in_focus()
         {

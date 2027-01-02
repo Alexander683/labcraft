@@ -76,14 +76,14 @@ fn shown(session: &Session, folder: &Path) -> String {
 
 /// A function or a type directly in the folder of a library.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Declared {
-    name: String,
-    file: String,
-    is_type: bool,
-    doc: Option<String>,
-    private: bool,
+pub(super) struct Declared {
+    pub(super) name: String,
+    pub(super) file: String,
+    pub(super) is_type: bool,
+    pub(super) doc: Option<String>,
+    pub(super) private: bool,
     /// Its file reads: one that does not bears the name of its file (R-22).
-    reads: bool,
+    pub(super) reads: bool,
     /// Its inputs and outputs.
     terminals: usize,
 }
@@ -95,15 +95,15 @@ impl Declared {
 }
 
 /// A library checked as a folder of a project that holds nothing else but a file that uses it: what it declares, as that file names it.
-struct Held {
+pub(super) struct Held {
     checked: Checked,
     names: Interner,
     /// By name.
-    declared: Vec<Declared>,
+    pub(super) declared: Vec<Declared>,
 }
 
 impl Held {
-    fn of(session: &Session, name: &str, folder: &Path) -> Option<Held> {
+    pub(super) fn of(session: &Session, name: &str, folder: &Path) -> Option<Held> {
         let limits = &session.config.limits;
         let mut walked = walk_library(session, folder, name, limits, walk::BOUNDS.files);
         let found = walked.files.iter().map(|found| &found.shown).chain(walked.refused.iter().map(|refused| &refused.shown));
@@ -126,7 +126,7 @@ impl Held {
 
     /// The libraries that its files and those of its sub-libraries use, its own and the primitives left out, by name: `from` says where each
     /// comes from, `missing` for one that neither the library nor the project gives.
-    fn uses(&self, session: &Session, name: &str) -> Result<Vec<Value>, CommandError> {
+    pub(super) fn uses(&self, session: &Session, name: &str) -> Result<Vec<Value>, CommandError> {
         let now = checked_of(session)?.map(|(now, _)| now);
         let is_of_it = |library: &&DeclaredLibrary| library.checked && first_of(&library.called) == name;
         let mut uses = BTreeMap::new();
@@ -145,6 +145,18 @@ impl Held {
                 let given = now.and_then(|now| given_by(session, now, called));
                 uses.entry(called).or_insert_with(|| given.unwrap_or(("missing", None)));
             }
+        }
+        // An entry that leads nowhere is said by its manifest, not by the files that use it.
+        let reports = std::iter::once(&self.checked.report).chain(self.checked.dependencies.iter().map(|dependency| &dependency.report));
+        let of_its_own = |file: &str| file.strip_prefix(name).is_some_and(|below| below.starts_with('/'));
+        let lost: Vec<&str> = reports
+            .flat_map(|report| report.diagnostics())
+            .filter(|diagnostic| of_its_own(&diagnostic.file))
+            .filter_map(labcraft_check::lost_by)
+            .collect();
+        let mut uses: BTreeMap<&str, _> = uses.into_iter().map(|(called, from)| (called.as_str(), from)).collect();
+        for called in lost {
+            uses.entry(called).or_insert(("missing", None));
         }
         Ok(uses.into_iter().map(|(called, (from, folder))| json!({ "library": called, "from": from, "folder": folder })).collect())
     }

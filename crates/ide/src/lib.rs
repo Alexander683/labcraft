@@ -60,10 +60,11 @@ use labcraft_engine::view::{
     Opened, Published, Shown as WindowShown, Tab, VIEWS_OF_A_FUNCTION, ViewKind, views_of,
     window::{file_of_opened, file_of_tab, tab_of, view_of_file},
 };
-use messages::{Kind, REPORT_SAID, REVEAL_RUN, REVEAL_RUN_SAID, SEND_SAID};
+use messages::{CHANGED_SAID, Kind, REPORT_SAID, REVEAL_RUN, REVEAL_RUN_SAID, SEND_SAID};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod add_library;
 mod agent_view;
 pub mod agents;
 pub mod areas;
@@ -92,6 +93,7 @@ mod inspect;
 pub mod keys;
 mod language;
 mod library_page;
+mod linking;
 mod list;
 mod messages;
 mod operator;
@@ -127,6 +129,7 @@ pub use console::Console;
 pub use detached::{Sides, opens_windows};
 pub use host::{Host, LastStep, Reply, Snapshot, Texts};
 pub use language::give as give_languages;
+pub use linking::FolderFor;
 pub use messages::{Lasting, Notice, Offer};
 pub use pane::Pane;
 pub use refused::{Fault, NoRun, NotRun};
@@ -350,6 +353,10 @@ pub enum Outward {
     OpenLink(String),
     /// `Open the file` of a line of LabCraft in `Problems` (ide.md 2): this file of the disk, in the editor of the system.
     OpenFile(PathBuf),
+    /// Ask for a folder of the disk, then give it with [`Ide::folder_chosen`].
+    ChooseFolder(FolderFor),
+    /// `Edit the original in its window` (ide.md 4): open this folder, that of a library, in the project where it lives.
+    EditOriginal(PathBuf),
     /// Ask for a trace file, anywhere on the disk, and show its values over the function of the window that has focus,
     /// named here; none for the window of the project.
     OpenTrace(Option<String>),
@@ -603,6 +610,12 @@ pub struct Ide {
     type_views: HashMap<String, type_view::TypeView>,
     /// The tabs of the libraries, by their manifests.
     pages: library_page::Pages,
+    /// What is done with the libraries of other folders, and its dialogs.
+    linking: linking::Linking,
+    /// The libraries of other folders that changed since the project was last open here, until it is said.
+    changed_libraries: Vec<String>,
+    /// The page that the message of these opens.
+    changed_page: Option<Opened>,
     /// `text.recovered`, asked once a project is open (architecture 12.6).
     recovery: Option<Reply>,
     recovery_asked: bool,
@@ -906,6 +919,9 @@ impl Ide {
             texts: HashMap::new(),
             type_views: HashMap::new(),
             pages: library_page::Pages::default(),
+            linking: linking::Linking::default(),
+            changed_libraries: Vec::new(),
+            changed_page: None,
             recovery: None,
             recovery_asked: false,
             callables: panels::Callables::default(),
@@ -1794,6 +1810,7 @@ impl Ide {
             self.take_replies(host, &view);
             self.follow_type_views(host, &view, ui.ctx());
             self.follow_pages(host, &view, ui.ctx());
+            self.follow_linking(&view, ui.ctx());
             self.search.stays(ui.ctx(), self.now);
             if self.search.follow(host, view.checks, self.now) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -2083,6 +2100,9 @@ impl Ide {
             outward.push(Outward::OpenLink(link));
         }
         self.show_settings(ui, host, &view, &mut outward);
+        if let Some(host) = host {
+            self.show_linking(ui.ctx(), host, &view, &mut outward);
+        }
         self.connect.show(ui.ctx());
         let kept = export::Last { format: if self.prefs.export_svg { Format::Svg } else { Format::Png }, dark: self.prefs.export_dark };
         let mut last = kept;
@@ -2329,6 +2349,7 @@ impl Ide {
         self.texts.clear();
         self.type_views.clear();
         self.pages.clear();
+        self.linking.new_project();
         // Their files are those of the project before.
         self.renaming = panels::Renaming::default();
         self.new_function = panels::NewFunction::default();
@@ -2403,6 +2424,75 @@ impl Ide {
         if waiting {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// What was asked of the libraries of other folders: the answers that came, and the libraries that changed while the project was
+    /// closed, once no other message is said.
+    fn follow_linking(&mut self, view: &Published, ctx: &egui::Context) {
+        let (told, found) = self.linking.follow(ctx, view);
+        for told in told {
+            match told {
+                linking::Told::Done(done) => self.messages.say_in(None, Kind::Tip, done),
+                linking::Told::Refused(why) => self.messages.say_in(None, Kind::Refusal, why),
+            }
+        }
+        if let Some(tab) = found {
+            self.project_tree.find(tab);
+            self.show_view(&Pane::Project);
+        }
+        if view.folder.is_some() && !self.changed_libraries.is_empty() && !self.messages.is_saying() {
+            let (said, page) = linking::changed(&std::mem::take(&mut self.changed_libraries), view);
+            self.messages.say_in(None, Kind::Changed { page: page.is_some() }, said);
+            self.changed_page = page;
+        }
+    }
+
+    /// The dialogs of the libraries of other folders.
+    fn show_linking(&mut self, ctx: &egui::Context, host: &dyn Host, view: &Published, outward: &mut Vec<Outward>) {
+        let given = add_library::Given { host, checks: view.checks, theme: self.theme(), now: self.now };
+        for wanted in self.linking.show(ctx, &given, view) {
+            match wanted {
+                add_library::Wanted::Folder => outward.push(Outward::ChooseFolder(FolderFor::Adding)),
+                add_library::Wanted::Added { copied, answer } => {
+                    if let Some(said) = self.linking.added(copied, &answer) {
+                        self.tell(said);
+                    }
+                }
+                add_library::Wanted::Refused(why) => self.messages.say_in(None, Kind::Refusal, why),
+            }
+        }
+    }
+
+    fn linking_asked(&mut self, asked: linking::Asked, host: Option<&dyn Host>, view: &Published, outward: &mut Vec<Outward>) {
+        if let Err(why) = self.reads_folders() {
+            self.say(Said::kept_english(why));
+            return;
+        }
+        let Some(host) = host else {
+            self.say(says!("open a project first"));
+            return;
+        };
+        match asked {
+            linking::Asked::Add => self.linking.adding.open(),
+            linking::Asked::Copy(names) => self.linking.copy(host, view, names),
+            linking::Asked::Choose(name) => outward.push(Outward::ChooseFolder(FolderFor::Library(name))),
+            linking::Asked::Edit(place) => outward.push(Outward::EditOriginal(place)),
+        }
+    }
+
+    /// The folder that [`Outward::ChooseFolder`] asked for.
+    pub fn folder_chosen(&mut self, host: &dyn Host, chosen_for: FolderFor, folder: &std::path::Path) {
+        let folder = folder.display().to_string();
+        match chosen_for {
+            FolderFor::Adding => self.linking.adding.chosen(folder),
+            FolderFor::Library(name) => self.linking.set_folder(host, &name, &folder),
+        }
+    }
+
+    /// The libraries of other folders that changed since the project was last open here (`view.open`, commands.md 9.12): the status bar
+    /// says it once.
+    pub fn libraries_changed(&mut self, libraries: Vec<String>) {
+        self.changed_libraries = libraries;
     }
 
     /// The views `Type`: the answers that came, and what they say in the status bar. The view of a closed tab goes once the
@@ -3719,6 +3809,11 @@ impl Ide {
         }
     }
 
+    /// Whether the window reads folders of the disk, outside the project, or why not: that of the web does not.
+    fn reads_folders(&self) -> Result<(), &'static str> {
+        if self.in_memory { Err(catalog::NO_FOLDERS) } else { Ok(()) }
+    }
+
     /// What the window has to offer now, for its menus and its command palette, over the tab that `shown` shows.
     fn offers(&self, shown: &WindowShown, view: &Published) -> keys::Offers {
         let from = shown.tab().or_else(|| self.standing(view));
@@ -4065,6 +4160,10 @@ impl Ide {
         }
         if command == REPORT_SAID {
             return self.messages.bug().map(|error| panels::Asked::Report { error: error.to_owned(), file: None });
+        }
+        if command == CHANGED_SAID {
+            self.messages.take_back(Kind::Changed { page: true });
+            return self.changed_page.take().map(|tab| panels::Asked::show(&tab, false));
         }
         if command == SEND_SAID {
             self.messages.take_back(Kind::Sent { failed: true });
@@ -4655,6 +4754,7 @@ impl Ide {
                 self.run(CommandRef::with_params("view.set_view", json!({ "file": file, "view": "text" })), host, view, outward);
             }
             panels::Asked::OpenFile(path) => outward.push(Outward::OpenFile(path)),
+            panels::Asked::Linked(asked) => self.linking_asked(asked, host, view, outward),
             panels::Asked::Command(id, params) => self.run(CommandRef::with_params(id, params), host, view, outward),
             panels::Asked::OnDrawing { function, id, params } => {
                 let on_drawing = !inspect::edits_an_input(&id, &params);
@@ -4883,6 +4983,8 @@ impl Ide {
             Some(function) if view.functions.iter().any(|listed| listed.function == function) => Some(Opened::Function(function)),
             _ if view.types.iter().any(|listed| listed.file == file) => Some(Opened::Type(file.to_owned())),
             _ if view.library_of(file).is_some() => Some(Opened::Library(file.to_owned())),
+            // The root of a project has no page (spec 4.2): it is open, which is what `labcraft FILE` asks.
+            _ if file == labcraft_engine::walk::MANIFEST => None,
             _ => {
                 self.say(says!("`{file}` is no function, no type and no library of the project", file));
                 None
@@ -6125,6 +6227,15 @@ impl Ide {
             keys::NEW_ENUM => self.open_new(panels::ENUM),
             keys::NEW_ALIAS => self.open_new(panels::Makes::Alias),
             "library.create" if !params.contains_key("path") => self.open_new(panels::Makes::Library),
+            // With no folder, the dialog that asks for it.
+            "library.add" if !params.contains_key("from") => self.linking_asked(linking::Asked::Add, host, view, outward),
+            // As the menu of a library does: what it copied is said, and those that another library needs are asked for.
+            "library.copy_into_project"
+                if params.len() == 1 && params.get("names").and_then(Value::as_array).is_some_and(|names| names.iter().all(Value::is_string)) =>
+            {
+                let names = params.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+                self.linking_asked(linking::Asked::Copy(names.map(str::to_owned).collect()), host, view, outward);
+            }
             // With no path, the field of a new function, or of a new struct; with no file, "Rename" of the function shown, there.
             "function.create" | "type.create" | "function.rename" if !params.contains_key("path") && !params.contains_key("file") => {
                 match id.as_str() {
@@ -7603,10 +7714,16 @@ impl DockPanels<Pane> for Content<'_> {
                 let makes = *view == Pane::Project && published.folder.is_some();
                 let own = if makes { bars::of_project(self.ide.target(published).tab().is_some()) } else { Vec::new() };
                 let keyed = self.ide.keyboard.as_ref() == Some(view);
+                let reads_folders = self.ide.reads_folders();
                 let (tree, new) = (&self.ide.project_tree, &mut self.ide.new_function);
-                let mut rows = |ui: &mut egui::Ui| project::new_menu(ui, &tree.folder(), new);
+                let mut adds = None;
+                let mut rows = |ui: &mut egui::Ui| {
+                    project::new_menu(ui, &tree.folder(), new);
+                    adds = adds.take().or(project::add_entry(ui, reads_folders));
+                };
                 let add = makes.then_some(kit_shell::panel_header::Add { hover: tl!("New function, type or library"), rows: &mut rows });
                 let body = bars::header(ui, view, area, &self.ide.areas, bars::Head { keyed, add, own }, &mut self.commands);
+                self.asked.extend(adds);
                 let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(body));
                 inside.shrink_clip_rect(body);
                 self.body_with_margin(&mut inside, view);
@@ -8003,6 +8120,7 @@ impl Content<'_> {
                     form_has_keys: self.ide.form_has_keyboard(ui.ctx()),
                     can_run: &|function| self.ide.can_run(view, Some(function)),
                     can_delete: &|file| self.ide.can_delete(view, file).map_err(|why| why.to_string()),
+                    reads_folders: self.ide.reads_folders(),
                 };
                 let asked = tree.show(ui, given);
                 (self.ide.project_tree, self.ide.new_function, self.ide.renaming) = (tree, new, renaming);
@@ -8025,6 +8143,7 @@ impl Content<'_> {
             Pane::Problems => {
                 let unparsed = unparsed(&self.ide.texts);
                 let help = keys::key_of(&self.ide.keymap, &CommandRef::new(keys::HELP));
+                self.ide.problems.reads_folders = self.ide.reads_folders().is_ok();
                 self.ide.problems.show(ui, view, focused, &self.ide.lasting, &unparsed, help.as_deref())
             }
             Pane::Run => {
@@ -8223,9 +8342,13 @@ impl Content<'_> {
         let tab = Opened::Library(file.to_owned());
         let (asked, toggle) = self.file_toolbar(ui, &tab, detached);
         let project = project::root_of(self.ide.project.as_deref(), self.view.folder.as_deref().unwrap_or(".")).0;
-        let given = library_page::Given { host: self.host, view: self.view, project: &project, theme: self.ide.theme() };
+        let reads_folders = self.ide.reads_folders().is_ok();
+        let given = library_page::Given { host: self.host, view: self.view, project: &project, reads_folders, theme: self.ide.theme() };
         // A file of the project open on the disk, and not one in the memory of a page of the web.
-        let on_disk = self.ide.project.as_deref().filter(|_| !self.ide.in_memory).map(|project| std::path::Path::new(project).join(file));
+        let on_disk = match self.view.linked_of(file) {
+            Some(linked) => linked.place.as_ref().map(|place| place.join(labcraft_engine::walk::MANIFEST)),
+            None => self.ide.project.as_deref().filter(|_| !self.ide.in_memory).map(|project| std::path::Path::new(project).join(file)),
+        };
         let on_page = view_of_file(self.view, file) == ViewKind::Page;
         let page = self.ide.pages.of(file);
         // The page keeps the room of its bar itself.
@@ -8244,6 +8367,7 @@ impl Content<'_> {
                     self.asked.push(panels::Asked::Command("view.set_view".to_owned(), params));
                 }
                 Wanted::OpenFile(path) => self.asked.push(panels::Asked::OpenFile(path)),
+                Wanted::Linked(asked) => self.asked.push(asked),
             }
         }
         self.file_tab_shown(ui, tab, detached, (KeysAt::Nowhere, toggle), asked)
@@ -8415,10 +8539,16 @@ impl Content<'_> {
         let before = folded.len();
         if let Some(file) = &shown.library {
             let folder = self.view.library_of(file).map_or(".", |listed| listed.folder.as_str());
-            let path = project::root_of(self.ide.project.as_deref(), folder).1;
+            let path = match self.view.linked_of(file) {
+                Some(linked) => linked.shown_place().or_else(|| linked.path.clone()).unwrap_or_default(),
+                None => project::root_of(self.ide.project.as_deref(), folder).1,
+            };
             // As the system writes it.
             let path = if path.contains('\\') { path.replace('/', "\\") } else { path };
-            self.ide.pages.inspector(ui, file, &path, folded);
+            match self.view.linked_of(file).filter(|linked| linked.place.is_none()) {
+                Some(linked) => library_page::lost_inspector(ui, linked, &path, folded),
+                None => self.ide.pages.inspector(ui, file, &path, folded),
+            }
             self.ide.prefs_changed |= before != self.ide.prefs.folded_sections.len();
             return Vec::new();
         }

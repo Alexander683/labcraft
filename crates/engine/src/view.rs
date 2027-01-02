@@ -40,7 +40,7 @@ mod originals;
 pub mod window;
 
 pub use open_tabs::{OpenTab, OpenTabs};
-use originals::{LinkedFrom, Original, linked_from, open_linked, open_linked_now, read_linked_again};
+use originals::{LinkedFrom, Original, follow_moved, linked_from, open_linked, open_linked_now, read_linked_again};
 pub use window::{Opened, Selection, Tab, VIEWS_OF_A_FUNCTION, ViewKind, views_of};
 
 /// The view state of a function that its file does not hold (notation 2.1), kept for the session only, by its file,
@@ -114,6 +114,28 @@ pub struct ListedLibrary {
     pub file: String,
     /// Why its manifest does not read: its tab opens on its text then, else on its page (ide.md 3).
     pub unread: Option<String>,
+}
+
+/// A library of another folder that the folder open uses by its `dependencies` (spec 4.3), found or not, as the tree of the window lists it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkedLibrary {
+    /// Its page, read only: it bears the name that a `use` writes, and its files are under `<linked>/`.
+    pub page: ListedLibrary,
+    /// Its path, as the manifest writes it; none for an entry that gives none.
+    pub path: Option<String>,
+    /// Its folder on the disk; none when it is not found, or not linked.
+    pub place: Option<PathBuf>,
+    /// Why the project cannot use it, in the words of the report, when it is not that nothing is there: its name is taken, its entry gives
+    /// no path.
+    pub refused: Option<String>,
+    pub version: Option<String>,
+}
+
+impl LinkedLibrary {
+    /// Its folder, as the system writes it; none when it is not found.
+    pub fn shown_place(&self) -> Option<String> {
+        self.place.as_ref().map(|place| place.display().to_string())
+    }
 }
 
 /// What one window shows (ide.md 9): the window of the project, the function of its tab shown; a detached window, its
@@ -201,6 +223,8 @@ pub struct Published {
     pub types: Vec<ListedType>,
     /// The libraries of the folder that have a page, one without a program included, in the order of their folders.
     pub libraries: Vec<ListedLibrary>,
+    /// The libraries of the `dependencies` of the folder, when it is the root of the project, in the order of their names.
+    pub linked: Vec<LinkedLibrary>,
     /// The functions of the libraries that the project only reads, shipped or of another folder, that a tab or a window asked
     /// for, each library whole (ide.md 4): named by their library (`scpi.query_f64`), each file as reports show it
     /// (`<labcraft>/scpi/query_f64.lcf`, `<linked>/meas/within.lcf`).
@@ -284,9 +308,17 @@ impl Published {
 
     /// The library of this manifest, when it has a page.
     pub fn library_of(&self, file: &str) -> Option<&ListedLibrary> {
+        if linked::is_linked_file(file) {
+            return self.linked_of(file).map(|linked| &linked.page);
+        }
         let folder = if file == walk::MANIFEST { "." } else { file.strip_suffix(walk::MANIFEST)?.strip_suffix('/')? };
         let at = self.libraries.binary_search_by(|listed| listed.folder.as_str().cmp(folder)).ok()?;
         self.libraries.get(at)
+    }
+
+    /// The library of `dependencies` of this manifest, `<linked>/meas/labcraft.toml`.
+    pub fn linked_of(&self, file: &str) -> Option<&LinkedLibrary> {
+        self.linked.iter().find(|linked| linked.page.file == file)
     }
 
     /// The tab of a file of the folder, or of a library read only: the function it gives, its type, or the library of this
@@ -1529,13 +1561,15 @@ pub fn files_changed(session: &mut Session) {
     }
     let before = session.view.main.file.clone();
     load(session);
+    follow_moved(session);
     let view = &mut session.view;
     // A function whose file went away is no longer shown; what was kept of a file gone goes too.
     let exists = |name: &String, functions: &[Listed]| functions.iter().any(|listed| listed.function == *name);
     // Those of the libraries read only stay while their library is there.
     let functions: Vec<Listed> = view.all_listed().cloned().collect();
     let types: BTreeSet<String> = view.now.types.iter().chain(&view.now.shipped_types).map(|listed| listed.file.clone()).collect();
-    let libraries: BTreeSet<String> = view.now.libraries.iter().map(|listed| listed.file.clone()).collect();
+    let pages = view.now.libraries.iter().chain(view.now.linked.iter().map(|linked| &linked.page));
+    let libraries: BTreeSet<String> = pages.map(|listed| listed.file.clone()).collect();
     let still = |tab: &Opened| match tab {
         Opened::Function(name) => exists(name, &functions),
         Opened::Type(file) => types.contains(file),
@@ -1653,10 +1687,13 @@ fn load(session: &mut Session) -> Vec<String> {
     let found = links.done();
     let changed = linked::since_last_time(session, found, loaded.report.errors() > 0);
     let view = &mut session.view;
+    // The commands of `dependencies` act on the manifest of the root.
+    let shown_is_root = shown == ".";
     view.now.folder = loaded.root.as_ref().map(|_| shown);
     view.now.functions = listed(&loaded);
     view.now.types = listed_types(&loaded);
     view.now.libraries = loaded.libraries.clone();
+    view.now.linked = if shown_is_root { loaded.linked.clone() } else { Vec::new() };
     let checked = Arc::new(loaded.report.clone());
     view.checked = Some(checked.clone());
     view.now.report = Some(checked);

@@ -258,6 +258,9 @@ pub(crate) fn view(kind: ViewKind) -> Option<Text> {
     })
 }
 
+pub(crate) const LINKED_LOST: Text =
+    text(en!("A library of another folder that this project cannot use now. Its page says why, and what to do."), FUNCTIONS);
+
 /// A function or a type that `functions.list` left out, or has not given yet.
 pub(crate) const NOT_LISTED: Text = text(en!("The list of the functions does not have it, or not yet. Open it to see what it is."), FUNCTIONS);
 
@@ -265,6 +268,13 @@ pub(crate) const FOLDER: Text = text(en!("A library of your project. Its name co
 
 pub(crate) const LIBRARY: Text =
     text(en!("A library that comes with LabCraft. Every project can call its functions; they can be read, not changed."), PANELS);
+
+pub(crate) const LINKED: Text = text(
+    en!(
+        "A library of another folder, which this project uses where it is. Its functions can be called here, and changed in the project where it lives."
+    ),
+    FUNCTIONS,
+);
 
 /// A panel (ide.md 4). Those to come say what they will do in their own words ([`crate::planned`]): none here.
 pub(crate) fn panel(pane: &Pane) -> Option<Text> {

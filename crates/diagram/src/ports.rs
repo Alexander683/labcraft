@@ -254,6 +254,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 on_panel: String::new(),
                 unread: terminal.seldom().unread,
                 second_name: terminal.seldom().enters_as.clone().unwrap_or_default(),
+                written: terminal.seldom().written,
             };
             // The arms share the terminal inside of a value that none of them reads: whichever is shown, a wire starts there.
             if port.unread && of_arms.is_some() && context.tabs.contains(&index) {
@@ -345,6 +346,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 on_panel: String::new(),
                 unread: false,
                 second_name: String::new(),
+                written: None,
             };
             if let Some(body) = loop_body {
                 outside.insert((body, true, rank), ports.len());
@@ -410,6 +412,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                 on_panel: String::new(),
                 unread: false,
                 second_name: String::new(),
+                written: None,
             };
             if is_latent {
                 latent.push(port);
@@ -605,6 +608,7 @@ pub(crate) fn build(context: &Context<'_, '_>, drawing: &mut Drawing) {
                     on_panel: String::new(),
                     unread: terminal.terminal.seldom().unread,
                     second_name: terminal.terminal.seldom().enters_as.clone().unwrap_or_default(),
+                    written: terminal.terminal.seldom().written,
                 };
                 let inside = ports.len();
                 if let Some(other) = port.facing.and_then(|other| ports.get_mut(other)) {

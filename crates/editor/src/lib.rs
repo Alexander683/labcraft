@@ -1203,8 +1203,9 @@ impl Canvas {
         self.resizing = None;
         self.growing = None;
         self.lifting = None;
-        self.sliding = match self.sliding.take() {
-            Some(sliding) if sliding.state != edge::State::Asked => sliding.again(&drawing),
+        let asked_slide = self.sliding.as_ref().filter(|sliding| sliding.state == edge::State::Asked).map(|sliding| sliding.port);
+        self.sliding = match (self.sliding.take(), &self.drawing) {
+            (Some(sliding), Some(old)) if sliding.state != edge::State::Asked => sliding.again(old, &drawing),
             _ => None,
         };
         // A route asked for is in the new drawing. A segment being moved goes on over the new drawing when its wire is
@@ -1256,7 +1257,12 @@ impl Canvas {
         self.open_focus = self.open_focus.take().and_then(|found| open::again(&drawing, &found));
         // As a terminal clicked, which is of no node selected.
         self.notch_focus = None;
-        self.square_focus = None;
+        // A selected square stays selected across a redraw, found again by its structure's key and side.
+        self.square_focus = self.square_focus.and_then(|at| {
+            let old = self.drawing.as_ref()?;
+            let asked = asked_slide.is_some_and(|port| wiring::at_one_point(old, at, port));
+            edge::square_again(old, &drawing, at, asked)
+        });
         self.focus_after = None;
         // The terminal of the focus, found again by its name and its node.
         self.port_focus = self.port_focus.and_then(|at| {
@@ -2444,7 +2450,7 @@ impl Canvas {
             // The square of a value on the edge of a structure or of the function is none of its terminals: no wire starts there
             // (notation 2.6). That of the function, of an outer value or of an output slides along its edge (notation 2.4).
             if let Some((from, square)) = from.and_then(|from| Some((from, wiring::square_at(drawing, from, &visible)?))) {
-                match edge::Sliding::square(drawing, square, from.y) {
+                match edge::Sliding::square(drawing, square, edge::State::Dragging, from.y) {
                     Ok(sliding) => self.sliding = Some(sliding),
                     Err(why) => input.intents.push(Intent::Say(why)),
                 }
@@ -3388,21 +3394,25 @@ impl Canvas {
         drawing.ports.iter().position(|port| signature::frame_terminal(port).as_deref() == Some(name.as_str()))
     }
 
-    /// Ctrl and Up or Down on a terminal of the frame of the function: to the next free place that way, the presses that
-    /// follow one another one move (notation 2.4, 2.6).
+    /// Ctrl and Up or Down on a terminal of the frame of the function, or on a square selected on the edge of a
+    /// structure: to the next free place that way, the presses that follow one another one move (notation 2.4, 2.6).
     fn slide(&mut self, drawing: &Drawing, port: usize, by: i64, now: f64, input: &mut Input) {
         if self.sliding.as_ref().is_some_and(|sliding| sliding.state == edge::State::Asked) {
             return;
         }
+        let port = parts::output_outside(drawing, port).unwrap_or(port);
         if self.sliding.as_ref().is_some_and(|sliding| sliding.port != port) {
             input.intents.extend(self.end_run());
             self.sliding = None;
         }
         let sliding = match &mut self.sliding {
             Some(sliding) => sliding,
-            None => match edge::Sliding::new(drawing, port, edge::State::Keys { last: now }, 0.0) {
-                Some(sliding) => self.sliding.insert(sliding),
-                None => return,
+            None => match edge::Sliding::square(drawing, port, edge::State::Keys { last: now }, 0.0) {
+                Ok(sliding) => self.sliding.insert(sliding),
+                Err(why) => {
+                    input.intents.push(Intent::Say(why));
+                    return;
+                }
             },
         };
         sliding.state = edge::State::Keys { last: now };
@@ -3525,8 +3535,9 @@ impl Canvas {
             if let Some(big) = found {
                 let size = if big { 64 } else { moving::GRID as i64 };
                 let now = ui.input(|input| input.time);
-                // A terminal of the frame of the function selected alone moves along its edge (notation 2.4).
-                if let Some(port) = self.selected_frame_terminal(drawing) {
+                // A terminal of the frame of the function selected alone, or a selected square on the edge of a
+                // structure, moves along its edge (notation 2.4, 2.6).
+                if let Some(port) = self.selected_frame_terminal(drawing).or(self.square_focus) {
                     if dy != 0 {
                         self.slide(drawing, port, dy * size, now, input);
                     }
@@ -4629,7 +4640,12 @@ impl Canvas {
         if let Some(focus) = focus.filter(|_| self.wiring.is_none()) {
             painter.circle_stroke(screen(wiring::centre(focus)), 6.0 * zoom, ring);
         }
-        if let Some((area, radius)) = self.square_focus.and_then(|square| lit::around_a_square(drawing, square)) {
+        let slides = self.sliding.as_ref().and_then(edge::Sliding::square_port);
+        if let Some((area, radius)) = self
+            .square_focus
+            .filter(|&square| !slides.is_some_and(|port| wiring::at_one_point(drawing, square, port)))
+            .and_then(|square| lit::around_a_square(drawing, square))
+        {
             painter.rect_stroke(Rect::from_min_max(screen(area.min), screen(area.max)), radius * zoom, ring, egui::StrokeKind::Middle);
         }
         if let Some(rerouting) = &self.rerouting {

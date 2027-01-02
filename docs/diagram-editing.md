@@ -72,12 +72,12 @@ is level with it.
   structure or of the function, stays drawn, in `ink.muted`, and on hover: "Size fixed (`frame ys size (…)` in
   `layout`). Right-click › Remove the fixed size". Under the same setting, "mark the fixed nodes". Removing the fixed size, in the context menu of the structure or of the edge of the frame of the
   function, deletes the entry (`frame.resize` with no size): the size is automatic again, and the position stays.
-- **A square slides along its edge** by a drag: that of an input or an output of the function, that of an outer value on the left edge of a
-  structure, a notch ([5](visual-notation.md)), and that of an output on its right edge. `terminal.move` at the drop, one step of undo, writes its entry alone:
+- **A square slides along its edge** by a drag, or by Ctrl and Up or Down when selected (2.6): that of an input or an output of the function, that of an outer value on the left edge of a
+  structure, a notch ([5](visual-notation.md)), and that of an output on its right edge. `terminal.move` at the drop or at the end of a run of presses, one step of undo, writes its entry alone:
   `input x at y` or `output z at y` for the function, `input total.k at y` or `output total.low at y` for a structure (spec 11). It stays on its edge, on the
   grid of 8 of the frame, at least 24 from the others of that edge, and its order among them can change; pressed and released at its height, it stays there,
-  off the grid too. During the drag, the square, its name, its wires and what stands outside of the function for an input are drawn where the drop puts
-  them. No wire starts from a square: a wire starts from the terminal beside it (2.6). "Remove the fixed position", in its context menu, gives it back to the placement.
+  off the grid too. While it moves, the square, its name, its wires and what stands outside of the function for an input are drawn where it goes.
+  No wire starts from a square: a wire starts from the terminal beside it (2.6). "Remove the fixed position", in its context menu, gives it back to the placement.
 - **A wire dropped on the edge of the function** makes an input or an output of it there (2.6, "A terminal made by a wire"), by the same rules: on the
   grid of 8, at the free place nearest the drop, at least 24 from the others of that edge. Its height is written, as that of a square that slid.
 - **The squares of the function** slide by their name too, and by what stands outside for them (their default, or the `?` of an input that has none).
@@ -810,9 +810,12 @@ the canvas shows.
 - **Moving a terminal of a block.** Ctrl and an arrow on a terminal of a node in compact view, as on a node (below),
   moves it to the next free place in that direction, onto the next side past a corner: `block.set_terminal` on the
   function called, one step each, with the note of 2.4.
-- **Moving a terminal of the frame.** Ctrl and Up or Down on a terminal of the frame of the function, selected alone,
-  moves it along its edge to the next free place on the grid in that direction, by 8, or by 64 with Shift: the presses
-  that follow one another are one run, one `terminal.move` and one step of undo, as for nodes (below). Left and Right do not take it off its edge.
+- **Moving a terminal of the frame or a square of a structure.** Ctrl and Up or Down on a terminal of the frame of the
+  function, selected alone, or on a square selected on the edge of a structure, moves it along its edge to the next
+  free place on the grid in that direction, by 8, or by 64 with Shift (staying inside the edge of a structure, at least
+  24 from its neighbours): the presses that follow one another are one run, one `terminal.move` and one step of undo,
+  as for nodes (below). The square stays selected after the move; a square that does not slide (a clause, the error on
+  the bottom line) says why in the status bar. Left and Right do not take it off its edge.
 - **What Enter does on a terminal** depends on what the terminal holds: a wire, Enter selects that wire (its whole
   value); a constant, a default or a hole, Enter opens its field or the list of its values, as a double-click does, the
   list for a boolean, which Enter does not change. On an input of a node that holds nothing, Enter opens the same field,

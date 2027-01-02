@@ -1,7 +1,7 @@
 //! The page (`docs/architecture.md`, 12.9): the window of `ide`, the same as the desktop's, in a canvas of the browser,
 //! eframe on WebGPU, or WebGL2 where the browser lacks it (`?webgl` asks for it); the session in a worker, which the
 //! [`Supervisor`] starts, feeds and restarts, behind the [`Shared`] host the window talks to. The project is in memory
-//! (ide.md 12): a bundled folder, a new project, or a folder dropped on the page or chosen, read once; a second one
+//! (ide.md 12): a bundled folder, a new project, or a folder or a zip dropped on the page or chosen, read once; a second one
 //! replaces it, after asking when it changed. No trace in the browser: a run needs threads (D-22).
 //!
 //! The address names the bundled folder and the function shown ([`link`](crate::link)), and the page writes it back as
@@ -35,8 +35,9 @@ use crate::BUNDLED;
 use crate::archive;
 use crate::folder::{self, Budget};
 use crate::link::Link;
-use crate::protocol::{File, Folder};
+use crate::protocol::{self, File, Folder};
 use crate::supervisor::{Action, Shared, Supervisor};
+use crate::unzip;
 use smoke::Smoke;
 
 /// Inter 4.1 Regular, the face of the panels (architecture 11.5; `ATTRIBUTION.md`).
@@ -113,6 +114,10 @@ fn js(error: JsValue) -> String {
 enum Incoming {
     /// From the worker of this number.
     Worker(u64, FromWorker),
+    /// A zip dropped or chosen.
+    Zip(web_sys::File),
+    /// From the worker that unpacks the zip of this number.
+    Unpacking(u64, FromWorker),
     /// A folder read, and why its walk stopped, if it did.
     Folder(Folder, Option<Said>),
     Failed(Said),
@@ -157,6 +162,15 @@ impl Drop for Running {
     }
 }
 
+/// A zip being unpacked, in a worker of its own: dropping it ends it.
+struct Unpacking {
+    number: u64,
+    zip: web_sys::File,
+    running: Running,
+    /// When the page ends it, [`unzip::MAX_SECONDS`] after the worker listens (the time of egui).
+    ends: Option<f64>,
+}
+
 struct Page {
     ide: Ide,
     shared: Shared,
@@ -164,6 +178,9 @@ struct Page {
     running: Option<Running>,
     /// The workers started, the first counting 1: what a worker ended says is not for the one that runs.
     started: u64,
+    /// The zip that the page is to open, and how many it took: a later one, or another project, replaces it.
+    unpacking: Option<Unpacking>,
+    zips: u64,
     start: StartList,
     /// The bundled folder open, which has an address; `None` for a project of the developer's.
     bundled: Option<&'static str>,
@@ -210,6 +227,8 @@ impl Page {
             inbox,
             running: None,
             started: 0,
+            unpacking: None,
+            zips: 0,
             start: StartList { recent: Vec::new(), examples: true, problem: None, in_memory: true },
             bundled: None,
             written: None,
@@ -259,6 +278,7 @@ impl Page {
     /// A project of the developer's (`bundled`: `None`) or a bundled folder, on `function` when it has it.
     fn open(&mut self, folder: Folder, bundled: Option<&'static str>, notice: Option<Said>, function: Option<String>) {
         self.bundled = bundled;
+        self.unpacking = None;
         self.start.problem = None;
         if let Some(notice) = notice {
             self.ide.say(notice);
@@ -279,7 +299,8 @@ impl Page {
                     Action::Start => {
                         self.running = None;
                         self.started += 1;
-                        match spawn(self.started, &self.inbox) {
+                        let number = self.started;
+                        match spawn(&self.inbox, move |said| Incoming::Worker(number, said)) {
                             Ok(running) => self.running = Some(running),
                             Err(error) => self.shared.with(|supervisor| supervisor.not_started(Said::as_it_is(error))),
                         }
@@ -298,8 +319,69 @@ impl Page {
         }
     }
 
+    /// Starts the worker that unpacks a zip.
+    fn unpack(&mut self, zip: web_sys::File) {
+        self.unpacking = None;
+        if let Some(why) = unzip::too_large(&zip.name(), zip.size() as u64) {
+            return self.say(why);
+        }
+        self.zips += 1;
+        let number = self.zips;
+        match spawn(&self.inbox, move |said| Incoming::Unpacking(number, said)) {
+            Ok(running) => self.unpacking = Some(Unpacking { number, zip, running, ends: None }),
+            Err(error) => self.say(unzip::does_not_open(&zip.name(), Said::as_it_is(error))),
+        }
+    }
+
+    /// What the worker of the zip says: it listens, and gets the zip; or the folder that the zip holds.
+    fn unpacking(&mut self, said: FromWorker, now: f64) {
+        let Some(unpacking) = &mut self.unpacking else { return };
+        let name = unpacking.zip.name();
+        let why = match said {
+            FromWorker::Message(bytes) => match protocol::decode(&bytes) {
+                Ok(protocol::FromWorker::Ready) => {
+                    unpacking.ends = Some(now + f64::from(unzip::MAX_SECONDS));
+                    match unpacking.running.worker.post_message(&unpacking.zip) {
+                        Ok(()) => return,
+                        Err(error) => unzip::does_not_open(&name, says!("it could not be reached: {error}", error = js(error))),
+                    }
+                }
+                Ok(protocol::FromWorker::Unpacked(Ok((folder, notice)))) => {
+                    self.unpacking = None;
+                    return self.opened(folder, notice.map(Said::message));
+                }
+                Ok(protocol::FromWorker::Unpacked(Err(why))) => Said::message(why),
+                Ok(_) => return,
+                Err(error) => unzip::does_not_open(&name, Said::message(error)),
+            },
+            FromWorker::Trapped => unzip::does_not_open(&name, says!("the worker that unpacks it stopped")),
+        };
+        self.unpacking = None;
+        self.say(why);
+    }
+
+    /// Ends the worker of a zip that takes too long.
+    fn end_unpacking(&mut self, now: f64, ctx: &egui::Context) {
+        let Some(unpacking) = &self.unpacking else { return };
+        ctx.set_cursor_icon(egui::CursorIcon::Progress);
+        let Some(left) = unpacking.ends.map(|ends| ends - now) else { return };
+        if left > 0.0 {
+            return ctx.request_repaint_after_secs(left as f32);
+        }
+        let name = unpacking.zip.name();
+        self.unpacking = None;
+        self.say(unzip::does_not_open(&name, says!("it takes more than {limit} s to unpack", limit = unzip::MAX_SECONDS)));
+    }
+
+    /// A folder read, or that a zip holds, opened when it may replace the project.
+    fn opened(&mut self, folder: Folder, notice: Option<Said>) {
+        if self.may_replace() {
+            self.open(folder, None, notice, None);
+        }
+    }
+
     /// What came since the last frame.
-    fn take_incoming(&mut self) {
+    fn take_incoming(&mut self, now: f64) {
         for incoming in self.inbox.take() {
             match incoming {
                 Incoming::Worker(worker, _) if worker != self.started => {}
@@ -308,11 +390,13 @@ impl Page {
                     self.running = None;
                     self.shared.with(Supervisor::trapped);
                 }
-                Incoming::Folder(folder, notice) => {
-                    if self.may_replace() {
-                        self.open(folder, None, notice, None);
+                Incoming::Zip(zip) => self.unpack(zip),
+                Incoming::Unpacking(number, said) => {
+                    if self.unpacking.as_ref().is_some_and(|unpacking| unpacking.number == number) {
+                        self.unpacking(said, now);
                     }
                 }
+                Incoming::Folder(folder, notice) => self.opened(folder, notice),
                 Incoming::Failed(why) => self.say(why),
             }
             self.perform();
@@ -345,7 +429,8 @@ impl Page {
                 }
             }
             // Asked once the folder is read, as for a folder dropped.
-            Outward::OpenFolder(_) => pick_folder(&self.inbox),
+            Outward::OpenFolder(_) => pick(&self.inbox, Pick::Folder),
+            Outward::OpenZip => pick(&self.inbox, Pick::Zip),
             Outward::OpenExample(at) => {
                 if let Some(example) = labcraft_ide::catalog::FOLDERS.get(at)
                     && let Some(bundled) = BUNDLED.iter().find(|bundled| bundled.name == example.folder)
@@ -433,7 +518,8 @@ impl eframe::App for Page {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.take_incoming();
+        let now = ui.input(|input| input.time);
+        self.take_incoming(now);
         loop {
             let downloaded = self.shared.supervisor.borrow_mut().take_download();
             let Some(zip) = downloaded else { break };
@@ -455,7 +541,7 @@ impl eframe::App for Page {
             LEAVING_LOSES.with(|loses| loses.set(changed));
         }
         self.write_address();
-        let now = ui.input(|input| input.time);
+        self.end_unpacking(now, ui.ctx());
         self.smoke(now, ui.ctx());
     }
 }
@@ -495,18 +581,18 @@ fn write_prefs(prefs: &Prefs) {
     }
 }
 
-/// Starts a worker whose messages and trap go to `inbox`, under the number `number`.
-fn spawn(number: u64, inbox: &Inbox) -> Result<Running, String> {
+/// Starts a worker whose messages and trap go to `inbox`, as what `incoming` makes of them.
+fn spawn(inbox: &Inbox, incoming: impl Fn(FromWorker) -> Incoming + Copy + 'static) -> Result<Running, String> {
     let worker = Worker::new(WORKER).map_err(js)?;
     let to = inbox.clone();
     let message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-        to.push(Incoming::Worker(number, FromWorker::Message(Uint8Array::new(&event.data()).to_vec())));
+        to.push(incoming(FromWorker::Message(Uint8Array::new(&event.data()).to_vec())));
     });
     let to = inbox.clone();
     let error = Closure::<dyn FnMut(ErrorEvent)>::new(move |event: ErrorEvent| {
         // The page answers for it: the browser need not print it again.
         event.prevent_default();
-        to.push(Incoming::Worker(number, FromWorker::Trapped));
+        to.push(incoming(FromWorker::Trapped));
     });
     worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
     worker.set_onerror(Some(error.as_ref().unchecked_ref()));
@@ -610,11 +696,16 @@ struct Listed {
     stopped: Option<Said>,
 }
 
+/// Gives the page a zip, whose folder it then opens.
+async fn read_zip(found: Found, inbox: Inbox) {
+    inbox.push(found.file().await.map_or_else(Incoming::Failed, Incoming::Zip));
+}
+
 /// Reads the files of a folder that [`folder::plan`] keeps, and opens it.
 async fn read_folder(listed: Listed, inbox: Inbox) {
     let paths: Vec<String> = listed.files.iter().map(|(path, _)| path.clone()).collect();
     let plan = folder::plan(&paths, &listed.folders);
-    if let Some(why) = folder::only_a_zip(&paths, &plan) {
+    if let Some(why) = folder::a_zip_inside(&paths, &plan) {
         return inbox.push(Incoming::Failed(why));
     }
     let mut found: Vec<Option<(String, Found)>> = listed.files.into_iter().map(Some).collect();
@@ -653,24 +744,40 @@ async fn read_folder(listed: Listed, inbox: Inbox) {
     if let Some(why) = folder::too_many(&paths, &plan.folders) {
         return inbox.push(Incoming::Failed(why));
     }
-    let notices = [listed.stopped, budget.notice(), config].into_iter().flatten();
-    let notice = notices.reduce(|first, next| says!("{first}; {next}", first, next));
+    let notice = folder::together([listed.stopped, budget.notice(), config]);
     let folder = Folder { name: listed.name, files, folders: plan.folders };
     inbox.push(Incoming::Folder(folder, notice));
 }
 
-/// The dialog of the browser that chooses a folder: its files come with their paths, the name of the folder first.
-fn pick_folder(inbox: &Inbox) {
+/// What the dialog of the browser chooses: it has no way to offer both.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// Its files come with their paths, the name of the folder first.
+    Folder,
+    Zip,
+}
+
+/// The dialog of the browser that chooses a folder or a zip, and the page then opens it.
+fn pick(inbox: &Inbox, what: Pick) {
     let Some(document) = web_sys::window().and_then(|window| window.document()) else { return };
     let Some(input) = document.create_element("input").ok().and_then(|element| element.dyn_into::<HtmlInputElement>().ok()) else { return };
     input.set_type("file");
-    input.set_multiple(true);
-    let _ = input.set_attribute("webkitdirectory", "");
+    match what {
+        Pick::Folder => {
+            input.set_multiple(true);
+            let _ = input.set_attribute("webkitdirectory", "");
+        }
+        Pick::Zip => input.set_accept(".zip"),
+    }
     let chosen = input.clone();
     let to = inbox.clone();
-    let on_change = Closure::once_into_js(move || match chosen.files() {
-        Some(files) => spawn_local(read_folder(chosen_files(&files), to)),
-        None => to.push(Incoming::Failed(says!("no folder was chosen"))),
+    let on_change = Closure::once_into_js(move || match (what, chosen.files()) {
+        (Pick::Folder, Some(files)) => spawn_local(read_folder(chosen_files(&files), to)),
+        (Pick::Folder, None) => to.push(Incoming::Failed(says!("no folder was chosen"))),
+        (Pick::Zip, files) => match files.and_then(|files| files.item(0)) {
+            Some(zip) => spawn_local(read_zip(Found::File(zip), to)),
+            None => to.push(Incoming::Failed(says!("no zip was chosen"))),
+        },
     });
     input.set_onchange(Some(on_change.unchecked_ref()));
     input.click();
@@ -694,8 +801,8 @@ fn chosen_files(files: &FileList) -> Listed {
     Listed { name: name.unwrap_or_default(), files: found, folders: Vec::new(), stopped: None }
 }
 
-/// What is dropped on the page: a folder, read as a folder chosen is; files and folders together, as the files of a
-/// folder named `dropped`.
+/// What is dropped on the page: a folder, read as a folder chosen is; a zip, as one chosen is; files and folders
+/// together, as the files of a folder named `dropped`.
 fn listen_to_drops(inbox: &Inbox) {
     let Some(window) = web_sys::window() else { return };
     let over = Closure::<dyn FnMut(DragEvent)>::new(|event: DragEvent| event.prevent_default());
@@ -710,6 +817,12 @@ fn listen_to_drops(inbox: &Inbox) {
         let roots: Vec<FileSystemEntry> = (0..items.length()).filter_map(|index| items.get(index)?.webkit_get_as_entry().ok().flatten()).collect();
         let to = to.clone();
         spawn_local(async move {
+            if let [only] = roots.as_slice()
+                && only.is_file()
+                && folder::is_a_zip(&only.name())
+            {
+                return read_zip(Found::Entry(only.clone().unchecked_into()), to).await;
+            }
             match dropped_files(roots).await {
                 Ok(listed) => read_folder(listed, to).await,
                 Err((path, why)) => to.unreadable(&path, why),

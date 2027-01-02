@@ -4,7 +4,9 @@
 //! give the edit back, as keys that egui hands the window; sets a setting of the user and one of the project; shows the
 //! view `Panel` of an example, whose elements must come from the worker; runs
 //! `project.download` as the menu does, and posts the zip and the name the page would save it under to the server that
-//! served it, once the zip counts as saved and leaving the page asks nothing, but while a name is half typed; and loads itself again
+//! served it, once the zip counts as saved and leaving the page asks nothing, but while a name is half typed; drops a zip
+//! that takes minutes to unpack, which the page must give up while it draws; opens the zip of the download as one dropped,
+//! which must give the same project; and loads itself again
 //! (`?smoke&reloaded`), where it reads the setting of the user from the session and reports. One step each frame.
 
 use std::sync::Arc;
@@ -20,9 +22,12 @@ use wasm_bindgen::prelude::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::RequestInit;
 
-use super::{LEAVING_LOSES, PREFS_KEY, Page, address, js, stored};
+use super::{Found, LEAVING_LOSES, PREFS_KEY, Page, address, js, read_zip, stored};
+use crate::folder;
 use crate::link::{self, DEFAULT_FUNCTION};
+use crate::protocol::{File, Folder};
 use crate::supervisor::Supervisor;
+use crate::unzip;
 
 /// How long the smoke test waits for each step, in seconds.
 const PATIENCE: f64 = 90.0;
@@ -30,6 +35,11 @@ const PATIENCE: f64 = 90.0;
 /// How long the field of "Rename" takes to open, before the test types in it, and the longest it waits for the page to see the text, in seconds.
 const FIELD_OPENS: f64 = 1.0;
 const PATIENCE_TYPED: f64 = 10.0;
+
+/// The zip that takes minutes to unpack: 32 MiB of blocks that give nothing ([`unzip::endless`]).
+const ENDLESS: usize = 32 * 1024 * 1024 / 5;
+/// The longest that the window may stand still while the page unpacks it, in seconds: well under what the page lets it take.
+const STILL: f64 = 4.0;
 
 /// The key of the store of the user that the test sets, and its value: not its default, so that it is seen to stay.
 pub const USER_KEY: (&str, bool) = ("editor.mark_fixed", false);
@@ -92,6 +102,10 @@ enum Step {
     Typed,
     /// Escape pressed in the field: until leaving the page asks nothing, which the reload then shows.
     GivenUp,
+    /// The zip that takes minutes was given to the page: until the page gives it up, drawing all along.
+    Endless,
+    /// The zip was given to the page as one dropped: until a new worker has the project it holds.
+    Dropped,
 }
 
 /// What the test presses at the next frame.
@@ -124,8 +138,13 @@ pub(super) struct Editing {
     typed: bool,
     /// The copy of the file before the last key.
     last: Vec<u8>,
-    /// What goes to the server once the zip is saved.
+    /// What goes to the server once the zip is saved, and opened again.
     sent: Option<Sent>,
+    /// What the zip must open as.
+    project: Folder,
+    /// The last frame of [`Step::Endless`], and whether its zip was being unpacked.
+    frame: f64,
+    unpacks: bool,
 }
 
 impl Page {
@@ -171,6 +190,9 @@ impl Page {
                             typed: false,
                             last: Vec::new(),
                             sent: None,
+                            project: Folder::default(),
+                            frame: now,
+                            unpacks: false,
                         };
                         Smoke::Editing(Box::new(editing))
                     }
@@ -259,6 +281,25 @@ impl Page {
     fn page_copy(&self, path: &str) -> Option<Vec<u8>> {
         let supervisor = self.shared.supervisor.borrow();
         supervisor.folder()?.files.iter().find(|file| file.path == path).map(|file| file.bytes.clone())
+    }
+
+    /// Gives the page a zip, as one dropped.
+    fn drop_zip(&self, name: &str, zip: &[u8]) -> Result<(), String> {
+        let file = file_of(name, zip).map_err(|why| format!("the browser made no file of `{name}`: {why}"))?;
+        spawn_local(read_zip(Found::File(file), self.inbox.clone()));
+        Ok(())
+    }
+
+    /// The project that the page holds, of what the page reads of a folder: its name, and its program files, its manifests
+    /// and its settings, by path.
+    fn project(&self) -> Option<Folder> {
+        let supervisor = self.shared.supervisor.borrow();
+        let folder = supervisor.folder()?;
+        let paths: Vec<String> = folder.files.iter().map(|file| file.path.clone()).collect();
+        let plan = folder::plan(&paths, &[]);
+        let mut files: Vec<File> = plan.read.iter().chain(&plan.config).filter_map(|&index| folder.files.get(index).cloned()).collect();
+        files.sort_by(|one, other| one.path.cmp(&other.path));
+        Some(Folder { name: folder.name.clone(), files, folders: Vec::new() })
     }
 
     /// One step of the edit, once the command before it answered.
@@ -383,7 +424,7 @@ impl Page {
                     // As the page does once `save` gave the zip to the browser (`save` itself is tried by hand).
                     self.shared.supervisor.borrow_mut().mark_saved();
                     let said = format!(
-                        "{}; `{DOWNLOAD}` gave {} bytes, to save as `{name}`, and leaving the page then asks nothing, but while a name is half typed; the page loads again",
+                        "{}; `{DOWNLOAD}` gave {} bytes, to save as `{name}`, and leaving the page then asks nothing, but while a name is half typed",
                         editing.said,
                         zip.len()
                     );
@@ -415,8 +456,63 @@ impl Page {
             }
             Step::GivenUp => {
                 if !LEAVING_LOSES.with(std::cell::Cell::get)
-                    && let Some(sent) = editing.sent.take()
+                    && let Some(project) = self.project()
                 {
+                    if let Err(why) = self.drop_zip("endless.zip", &unzip::endless(ENDLESS)) {
+                        return fail(&format!("{}; then {why}", editing.said));
+                    }
+                    editing.project = project;
+                    editing.step = Step::Endless;
+                    editing.since = now;
+                    // The frame that made the zip counts for nothing.
+                    editing.frame = f64::INFINITY;
+                }
+            }
+            Step::Endless => {
+                let still = now - editing.frame;
+                editing.frame = now;
+                if still > STILL {
+                    return fail(&format!("{}; then the window stood still for {still:.1} s while a zip was unpacked", editing.said));
+                }
+                let unpacks = self.unpacking.is_some();
+                if unpacks || !editing.unpacks {
+                    editing.unpacks = unpacks;
+                } else if self.started != 2 || self.project().as_ref() != Some(&editing.project) {
+                    return fail(&format!("{}; then a zip that takes minutes to unpack opened", editing.said));
+                } else if let Some(sent) = &mut editing.sent {
+                    sent.said = format!("{}; gave up a zip after {:.0} s, drawing all along", sent.said, now - editing.since);
+                    let (name, zip) = (sent.name.clone(), sent.zip.clone());
+                    if let Err(why) = self.drop_zip(&name, &zip) {
+                        return fail(&format!("{}; then {why}", editing.said));
+                    }
+                    editing.step = Step::Dropped;
+                    editing.since = now;
+                }
+            }
+            Step::Dropped => {
+                // One worker drew first, one after the trap; the project that the zip holds starts the third.
+                let snapshot = self.shared.snapshot();
+                if let Some(why) = snapshot.notices.first() {
+                    return fail(&format!("{}; then the zip dropped gave {why:?}", editing.said));
+                }
+                let opened = self.started == 3 && !self.shared.supervisor.borrow().busy() && snapshot.view.folder.is_some();
+                if opened
+                    && !LEAVING_LOSES.with(std::cell::Cell::get)
+                    && let Some(mut sent) = editing.sent.take()
+                {
+                    let project = self.project().unwrap_or_default();
+                    if project != editing.project {
+                        let paths = |folder: &Folder| folder.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>().join(", ");
+                        return fail(&format!(
+                            "{}; then the zip dropped opened as `{}` ({}), where `{}` ({}) was saved",
+                            editing.said,
+                            project.name,
+                            paths(&project),
+                            editing.project.name,
+                            paths(&editing.project)
+                        ));
+                    }
+                    sent.said = format!("{}; dropped, that zip opened as `{}` with the same {} files", sent.said, project.name, project.files.len());
                     spawn_local(send_zip_and_reload(sent));
                     return Smoke::Done;
                 }
@@ -424,6 +520,12 @@ impl Page {
         }
         Smoke::Editing(editing)
     }
+}
+
+/// The zip as the browser gives a file that is dropped.
+fn file_of(name: &str, zip: &[u8]) -> Result<web_sys::File, String> {
+    let parts = js_sys::Array::of1(&Uint8Array::from(zip));
+    web_sys::File::new_with_u8_array_sequence(&parts, name).map_err(js)
 }
 
 /// Reports a failure, which ends the test.

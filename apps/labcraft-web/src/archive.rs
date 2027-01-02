@@ -13,13 +13,13 @@ use flate2::write::DeflateEncoder;
 use kit_i18n::says;
 
 /// Bit 11 of the flags: the name is UTF-8.
-const UTF8: u16 = 1 << 11;
+pub(crate) const UTF8: u16 = 1 << 11;
 /// Version 2.0 of the format: deflate and folders.
 const VERSION: u16 = 20;
 /// Made by: Unix (3), version 2.0, so that the external attributes give the permissions.
 const MADE_BY: u16 = (3 << 8) | VERSION;
-const STORED: u16 = 0;
-const DEFLATED: u16 = 8;
+pub(crate) const STORED: u16 = 0;
+pub(crate) const DEFLATED: u16 = 8;
 /// `-rw-r--r--` and `drwxr-xr-x`, as Unix writes them, and the MS-DOS bit of a folder.
 const FILE_ATTRIBUTES: u32 = 0o100_644 << 16;
 const FOLDER_ATTRIBUTES: u32 = (0o040_755 << 16) | 0x10;
@@ -29,6 +29,10 @@ const FOLDER_ATTRIBUTES: u32 = (0o040_755 << 16) | 0x10;
 /// ([`folder::too_many`](crate::folder::too_many)).
 pub const MAX_ENTRIES: usize = 0xFFFE;
 const MAX_BYTES: u64 = 0xFFFF_FFFE;
+
+/// The comment of each zip written: its root is the root of the project, whatever it holds. The reader
+/// ([`unzip`](crate::unzip)) would else take the one folder of a project for the project.
+pub const COMMENT: &[u8] = b"LabCraft project";
 
 /// What a zip holds: a file and its bytes, or a folder; its path from the root of the zip, with `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,7 +74,7 @@ impl Stamp {
 }
 
 /// Whether a path can name an entry: relative, with `/`, each part a name (no `.`, `..` or empty part, no `\`).
-fn plain(path: &str) -> bool {
+pub(crate) fn plain(path: &str) -> bool {
     !path.is_empty() && !path.contains('\\') && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
@@ -206,7 +210,8 @@ pub fn write(entries: &[Entry], stamp: Stamp) -> Result<Vec<u8>, Refused> {
     put16(&mut out, count);
     put32(&mut out, length);
     put32(&mut out, start);
-    put16(&mut out, 0);
+    put16(&mut out, u16::try_from(COMMENT.len()).unwrap_or_default());
+    out.extend_from_slice(COMMENT);
     Ok(out)
 }
 
@@ -291,10 +296,9 @@ mod tests {
         // Local header: 30 bytes and the name `e/`.
         let local = [0x50, 0x4b, 0x03, 0x04, 20, 0, 0x00, 0x08, 0, 0, 0, 0, 0x21, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'e', b'/'];
         assert_eq!(zip.get(..32), Some(local.as_slice()));
-        // The end record: one entry, a directory of 46 + 2 bytes at offset 32.
-        let end = [0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0, 48, 0, 0, 0, 32, 0, 0, 0, 0, 0];
-        assert_eq!(zip.get(zip.len() - 22..), Some(end.as_slice()));
-        assert_eq!(zip.len(), 32 + 48 + 22);
+        // The end record: one entry, a directory of 46 + 2 bytes at offset 32, a comment of 16 bytes.
+        let end = [0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0, 48, 0, 0, 0, 32, 0, 0, 0, 16, 0];
+        assert_eq!(zip.get(80..), Some([&end[..], b"LabCraft project"].concat().as_slice()));
     }
 
     /// Read back by another reader, the `zip` crate: each entry, its name, its bytes, whether it is a folder, the method

@@ -119,8 +119,8 @@ impl Sliding {
 
     /// The square that the terminal `port` stands for ([`wiring::square_at`]), of the function, of a notch or of an output, pressed at the height
     /// `from`, in units; else why it stays where it is.
-    pub fn square(drawing: &Drawing, port: usize, from: f32) -> Result<Sliding, Said> {
-        if let Some(sliding) = Sliding::new(drawing, port, State::Dragging, from) {
+    pub fn square(drawing: &Drawing, port: usize, state: State, from: f32) -> Result<Sliding, Said> {
+        if let Some(sliding) = Sliding::new(drawing, port, state, from) {
             return Ok(sliding);
         }
         let terminal = square_named(drawing, port)?;
@@ -136,7 +136,7 @@ impl Sliding {
         let start = crate::rerouting::unit(found.y - origin);
         let (x, origin) = (edge as f32 / 100.0, origin as f32 / 100.0);
         let (square, range) = (Some(Slid::default()), Some(range));
-        Ok(Sliding { port, terminal, square, state: State::Dragging, x, origin, from, start, others, range, drawn: start, y: start })
+        Ok(Sliding { port, terminal, square, state, x, origin, from, start, others, range, drawn: start, y: start })
     }
 
     /// The same move over a new drawing, its terminal found again by its name: where it started and where it goes stay,
@@ -154,7 +154,7 @@ impl Sliding {
             let named = |port: usize| square_named(drawing, port).is_ok_and(|terminal| terminal == self.terminal);
             let mut squares = drawing.ports.iter().enumerate().filter(|(_, port)| of_it(port));
             let port = squares.find_map(|(at, _)| named(at).then_some(at))?;
-            Sliding::square(drawing, port, self.from).ok()?
+            Sliding::square(drawing, port, self.state, self.from).ok()?
         } else {
             let port = drawing.ports.iter().position(|port| frame_terminal(port).as_deref() == Some(self.terminal.as_str()))?;
             Sliding::new(drawing, port, self.state, self.from)?
@@ -198,7 +198,11 @@ impl Sliding {
     /// One press: by `by` units, to the next free place in that direction.
     pub fn step(&mut self, drawing: &Drawing, by: i64) {
         let snapped = ((self.y + by) as f32 / GRID).round() as i64 * GRID as i64;
-        self.go_to(drawing, next_free(snapped, &self.others, by.signum()));
+        let next = match self.range {
+            Some(range) => next_free_within(self.y, snapped, range, &self.others, by.signum()).unwrap_or(self.y),
+            None => next_free(snapped, &self.others, by.signum()),
+        };
+        self.go_to(drawing, next);
     }
 
     /// Whether it goes elsewhere than where the drawing shows it.
@@ -351,6 +355,49 @@ fn next_free(y: i64, others: &[i64], toward: i64) -> i64 {
     (0..=SEARCH).map(|k| y + k * step).find(|&candidate| is_free(candidate, others)).unwrap_or(y)
 }
 
+/// The first free place on the grid within `low..=high` moving from `from` in direction `toward`
+/// starting at `wanted` (clamped into `low..=high`). If `wanted` lands past `high`/`low` or on a
+/// neighbour near the edge, falls back toward `from` while still moving strictly in `toward`.
+fn next_free_within(from: i64, wanted: i64, (low, high): (i64, i64), others: &[i64], toward: i64) -> Option<i64> {
+    if low > high || toward == 0 {
+        return None;
+    }
+    let step = GRID as i64;
+    let start = wanted.clamp(low, high);
+    if toward > 0 {
+        let mut c = start;
+        while c <= high {
+            if c > from && is_free(c, others) {
+                return Some(c);
+            }
+            c += step;
+        }
+        let mut c = start - step;
+        while c >= low && c > from {
+            if is_free(c, others) {
+                return Some(c);
+            }
+            c -= step;
+        }
+    } else {
+        let mut c = start;
+        while c >= low {
+            if c < from && is_free(c, others) {
+                return Some(c);
+            }
+            c -= step;
+        }
+        let mut c = start + step;
+        while c <= high && c < from {
+            if is_free(c, others) {
+                return Some(c);
+            }
+            c += step;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +455,44 @@ mod tests {
         assert_eq!(moving.y, 40);
         moving.step(&drawing, -64);
         assert_eq!(moving.y, -24);
+    }
+
+    /// On an edge of a structure, presses stay inside `range`, jump past neighbours, and stay when no free place lies in that direction.
+    #[test]
+    fn a_press_on_a_square_respects_the_edge_bounds() {
+        let drawing = Drawing::default();
+        let mut moving = Sliding {
+            port: 0,
+            terminal: "input total.k".to_owned(),
+            square: None,
+            state: State::Keys { last: 0.0 },
+            x: 0.0,
+            origin: 0.0,
+            from: 0.0,
+            start: 40,
+            others: vec![64],
+            range: Some((40, 112)),
+            drawn: 40,
+            y: 40,
+        };
+        // At the top of the edge: Up stays, nothing changes.
+        moving.step(&drawing, -8);
+        assert_eq!((moving.y, moving.changed()), (40, false));
+        // Down skips past neighbour at 64 (48..=80 within 24) to 88.
+        moving.step(&drawing, 8);
+        assert_eq!(moving.y, 88);
+        // Shift+Down jumps toward bottom and lands on 112 (high).
+        moving.step(&drawing, 64);
+        assert_eq!(moving.y, 112);
+        // At the bottom of the edge: Down stays.
+        moving.step(&drawing, 8);
+        assert_eq!(moving.y, 112);
+        // Up skips past 64 back to 40.
+        moving.step(&drawing, -64);
+        assert_eq!(moving.y, 40);
+        // Neighbour right next to the bottom edge: no free place below 40 in (40, 80) with other at 64.
+        moving.range = Some((40, 80));
+        moving.step(&drawing, 8);
+        assert_eq!((moving.y, moving.changed()), (40, false));
     }
 }

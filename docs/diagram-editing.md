@@ -810,9 +810,12 @@ the canvas shows.
 - **Moving a terminal of a block.** Ctrl and an arrow on a terminal of a node in compact view, as on a node (below),
   moves it to the next free place in that direction, onto the next side past a corner: `block.set_terminal` on the
   function called, one step each, with the note of 2.4.
-- **Moving a terminal of the frame.** Ctrl and Up or Down on a terminal of the frame of the function, selected alone,
-  moves it along its edge to the next free place on the grid in that direction, by 8, or by 64 with Shift: the presses
-  that follow one another are one run, one `terminal.move` and one step of undo, as for nodes (below). Left and Right do not take it off its edge.
+- **Moving a terminal of the frame or a square of a structure.** Ctrl and Up or Down on a terminal of the frame of the
+  function, selected alone, or on a square selected on the edge of a structure, moves it along its edge to the next
+  free place on the grid in that direction, by 8, or by 64 with Shift (staying inside the edge of a structure, at least
+  24 from its neighbours): the presses that follow one another are one run, one `terminal.move` and one step of undo,
+  as for nodes (below). The square stays selected after the move; a square that does not slide (a clause, the error on
+  the bottom line) says why in the status bar. Left and Right do not take it off its edge.
 - **What Enter does on a terminal** depends on what the terminal holds: a wire, Enter selects that wire (its whole
   value); a constant, a default or a hole, Enter opens its field or the list of its values, as a double-click does, the
   list for a boolean, which Enter does not change. On an input of a node that holds nothing, Enter opens the same field,

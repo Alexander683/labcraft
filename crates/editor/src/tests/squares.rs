@@ -453,3 +453,110 @@ fn a_square_dragged_goes_on_over_a_new_drawing() {
         assert_eq!(intents, expected, "{terminal}, a drop {by} below the press");
     }
 }
+
+/// Notation 2.6: Ctrl and Up or Down on a selected square of a structure slide it by 8 (64 with Shift) inside its edge,
+/// skipping neighbours, batching consecutive presses into one `terminal.move`, keeping the square selected after a redraw,
+/// doing nothing on Left/Right or at the bounds, and explaining why a clause does not slide.
+#[test]
+fn ctrl_and_up_or_down_slide_a_selected_square_on_a_structure() {
+    let for_at = |extra_layout: &str| {
+        let text = format!(
+            "labcraft 1\n\nuse core\n\nfn main(xs: [f64], k: f64, m: f64) -> (out: [f64]) {{\n    out = for v in xs {{\n        a = core.mul(v, k)\n        b = core.add(a, m)\n        collect b\n    }}\n}}\n\nlayout {{\n    frame out size (240, 240)\n    node out at (120, 40)\n{extra_layout}}}\n"
+        );
+        drawing(&text, &ViewState::default())
+    };
+    let click = |at: Pos2| {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]
+    };
+    let key = |k: egui::Key, shift: bool| {
+        let modifiers = egui::Modifiers { command: true, ctrl: true, shift, ..egui::Modifiers::NONE };
+        vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers }]
+    };
+
+    // 1. Both a notch (`input out.k`) and an output (`output out.out`): two Ctrl+Down presses ask for one
+    //    `terminal.move` 16 lower, and after a redraw the square stays selected so one more press moves it again.
+    for (terminal, label) in [("input out.k", "k"), ("output out.out", "out")] {
+        let drawn = for_at(&format!("    {terminal} at 96\n    input out.m at 200\n"));
+        let (ctx, mut canvas) = canvas_of(&drawn);
+        let shown = Shown::default();
+        let pos = middle(&drawn, label);
+        frame_shown(&ctx, &mut canvas, 1.0, click(pos), &shown);
+        assert!(canvas.square_focus.is_some(), "{terminal} should be selected after click");
+
+        // Left and Right do nothing.
+        let (_, _, left) = frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowLeft, false), &shown);
+        let (_, _, right) = frame_shown(&ctx, &mut canvas, 1.2, key(egui::Key::ArrowRight, false), &shown);
+        assert!(left.is_empty() && right.is_empty(), "{terminal}: Left/Right must do nothing");
+
+        // Two Ctrl+Down presses are one run -> one `terminal.move` at 96 + 16 = 112 once a second elapses.
+        let (_, _, p1) = frame_shown(&ctx, &mut canvas, 1.3, key(egui::Key::ArrowDown, false), &shown);
+        let (_, _, p2) = frame_shown(&ctx, &mut canvas, 1.4, key(egui::Key::ArrowDown, false), &shown);
+        assert!(p1.is_empty() && p2.is_empty());
+        let (_, _, after_pause) = frame_shown(&ctx, &mut canvas, 2.6, vec![], &shown);
+        assert_eq!(after_pause, vec![Intent::MoveTerminal { terminal: terminal.to_owned(), y: 112 }], "{terminal}");
+
+        // After redraw with the new height, the square stays selected and one more press moves it again (112 -> 120).
+        let moved = for_at(&format!("    {terminal} at 112\n    input out.m at 200\n"));
+        canvas.set_drawing(moved, false);
+        assert!(canvas.square_focus.is_some(), "{terminal} must stay selected after redraw");
+        frame_shown(&ctx, &mut canvas, 3.0, key(egui::Key::ArrowDown, false), &shown);
+        let (_, _, next_move) = frame_shown(&ctx, &mut canvas, 4.2, vec![], &shown);
+        assert_eq!(next_move, vec![Intent::MoveTerminal { terminal: terminal.to_owned(), y: 120 }], "{terminal}");
+    }
+
+    // 2. Neighbour in the way: k at 96, m at 120 -> Ctrl+Down skips past m (24 clearance) to 144;
+    //    Shift+Down moves by 64 (144 -> 208); another key (Tab) ends the run; click ends a run too.
+    let drawn = for_at("    input out.k at 96\n    input out.m at 120\n");
+    let (ctx, mut canvas) = canvas_of(&drawn);
+    let shown = Shown::default();
+    frame_shown(&ctx, &mut canvas, 1.0, click(middle(&drawn, "k")), &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowDown, false), &shown);
+    // Ended by another key (Tab): 96 skips 120 to 144.
+    let tab = vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+    let (_, _, by_tab) = frame_shown(&ctx, &mut canvas, 1.2, tab, &shown);
+    assert!(by_tab.contains(&Intent::MoveTerminal { terminal: "input out.k".to_owned(), y: 144 }), "{by_tab:?}");
+
+    // Shift+Down from 144 moves by 64 to 208; a click outside ends the run.
+    let drawn2 = for_at("    input out.k at 144\n    input out.m at 120\n");
+    let (ctx, mut canvas) = canvas_of(&drawn2);
+    frame_shown(&ctx, &mut canvas, 1.0, click(middle(&drawn2, "k")), &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowDown, true), &shown);
+    let (_, _, by_click) = frame_shown(&ctx, &mut canvas, 1.2, click(Pos2::new(10.0, 10.0)), &shown);
+    assert!(by_click.contains(&Intent::MoveTerminal { terminal: "input out.k".to_owned(), y: 208 }), "{by_click:?}");
+
+    // 3. At the top (64, half a place under header + tabs of a `match` in tabs) and at the bottom (224) of the edge:
+    //    stays, and nothing is written.
+    let tabs = ViewState { tabs: true, ..ViewState::default() };
+    let at_top = drawing(&format!("{ARMS}\nlayout {{\n    frame y size (240, 240)\n    output y.y at 64\n}}\n"), &tabs);
+    let top_square = at_top.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.value == "y").unwrap();
+    let top_pos = fields::units(top_square.square.unwrap()).center();
+    let (ctx, mut canvas) = canvas_of(&at_top);
+    frame_shown(&ctx, &mut canvas, 1.0, click(top_pos), &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowUp, false), &shown);
+    let (_, _, at_top_done) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    assert!(at_top_done.is_empty(), "at top of edge nothing should be written: {at_top_done:?}");
+
+    let at_bot = drawing(&format!("{ARMS}\nlayout {{\n    frame y size (240, 240)\n    output y.y at 224\n}}\n"), &tabs);
+    let bot_square = at_bot.ports.iter().find(|port| !port.input && !port.frame && port.placed.is_some() && port.value == "y").unwrap();
+    let bot_pos = fields::units(bot_square.square.unwrap()).center();
+    let (ctx, mut canvas) = canvas_of(&at_bot);
+    frame_shown(&ctx, &mut canvas, 1.0, click(bot_pos), &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowDown, false), &shown);
+    let (_, _, at_bot_done) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    assert!(at_bot_done.is_empty(), "at bottom of edge nothing should be written: {at_bot_done:?}");
+
+    // 4. A clause (`v` of `for v in xs`): nothing moves, and the status bar says why.
+    let drawn_clause = for_at("");
+    let (ctx, mut canvas) = canvas_of(&drawn_clause);
+    frame_shown(&ctx, &mut canvas, 1.0, click(middle(&drawn_clause, "v")), &shown);
+    let (_, _, clause_intents) = frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowDown, false), &shown);
+    assert!(
+        clause_intents.iter().any(|intent| matches!(intent, Intent::Say(_)))
+            && clause_intents.iter().all(|intent| !matches!(intent, Intent::MoveTerminal { .. })),
+        "clause must explain why it does not slide: {clause_intents:?}"
+    );
+}

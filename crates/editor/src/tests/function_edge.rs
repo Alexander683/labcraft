@@ -226,7 +226,7 @@ fn only_the_marks_of_what_moves_hide() {
     assert_ne!(moving, still);
     for (caption, hidden) in [("name", true), ("x", false)] {
         let port = drawn.ports.iter().position(|port| port.frame && port.placed.is_none() && port.caption == caption).expect("the input");
-        let mut sliding = crate::edge::Sliding::square(&drawn, port, 0.0).expect("it slides");
+        let mut sliding = crate::edge::Sliding::square(&drawn, port, crate::edge::State::Dragging, 0.0).expect("it slides");
         sliding.set_at(&drawn, 48.0);
         let square = sliding.square.as_ref().expect("its square");
         assert_eq!(square.stands_for(crate::edge::Part::Mark(moving)), hidden, "{caption}");

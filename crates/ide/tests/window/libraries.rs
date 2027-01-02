@@ -63,7 +63,7 @@ fn before() -> Vec<String> {
     FILES.iter().map(|(_, text)| (*text).to_owned()).collect()
 }
 
-fn shows(harness: &Harness<'_, State>, text: &str) -> bool {
+pub(super) fn shows(harness: &Harness<'_, State>, text: &str) -> bool {
     texts(harness).iter().any(|shown| shown.contains(text))
 }
 
@@ -71,7 +71,7 @@ fn page_shown(harness: &Harness<'_, State>) -> Option<String> {
     harness.state().host.snapshot().view.main.library.clone()
 }
 
-fn undone(harness: &mut Harness<'_, State>) {
+pub(super) fn undone(harness: &mut Harness<'_, State>) {
     undo(harness);
     settle(harness);
 }
@@ -538,10 +538,10 @@ fn the_line_of_a_library_opens_its_page() {
     assert_eq!((page_shown(&harness).as_deref(), unfolded(&harness)), (Some(PAGE), true), "two clicks leave the fold as it was");
     let mut harness = bench();
     open_menu(&mut harness, "meas");
-    choose_entry(&mut harness, "Open its page Enter");
+    choose_entry(&mut harness, "Open Enter");
     assert_eq!(page_shown(&harness).as_deref(), Some(PAGE));
     open_menu(&mut harness, "p");
-    assert!(find_entry(&harness, "Open its page Enter").is_none() && find_entry(&harness, "New library…").is_some());
+    assert!(find_entry(&harness, "Open Enter").is_none() && find_entry(&harness, "New library…").is_some());
 }
 
 /// The blocks of the page are those that the others see, with their band, and are asked no more once they are there.
@@ -565,7 +565,7 @@ fn the_page_draws_the_blocks_as_another_library_does() {
 fn a_library_opened_alone_is_renamed_where_it_is() {
     let mut harness = harness(fake_with(&[("/p/labcraft.toml", "name = \"bench\"\n")]));
     open_menu(&mut harness, "p");
-    choose_entry(&mut harness, "Open its page Enter");
+    choose_entry(&mut harness, "Open Enter");
     settle(&mut harness);
     assert_eq!(page_shown(&harness).as_deref(), Some("labcraft.toml"));
     assert!(has_tab(&harness, "bench"));

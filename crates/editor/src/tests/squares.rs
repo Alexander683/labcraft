@@ -484,8 +484,9 @@ fn ctrl_and_up_or_down_slide_a_selected_square_on_a_structure() {
         let (ctx, mut canvas) = canvas_of(&drawn);
         let shown = Shown::default();
         let pos = middle(&drawn, label);
+        let expected_before = wiring::square_at(&drawn, pos, &|_| true).expect("square before");
         frame_shown(&ctx, &mut canvas, 1.0, click(pos), &shown);
-        assert!(canvas.square_focus.is_some(), "{terminal} should be selected after click");
+        assert_eq!(canvas.square_focus, Some(expected_before), "{terminal} should be selected after click");
 
         // Left and Right do nothing.
         let (_, _, left) = frame_shown(&ctx, &mut canvas, 1.1, key(egui::Key::ArrowLeft, false), &shown);
@@ -499,10 +500,11 @@ fn ctrl_and_up_or_down_slide_a_selected_square_on_a_structure() {
         let (_, _, after_pause) = frame_shown(&ctx, &mut canvas, 2.6, vec![], &shown);
         assert_eq!(after_pause, vec![Intent::MoveTerminal { terminal: terminal.to_owned(), y: 112 }], "{terminal}");
 
-        // After redraw with the new height, the square stays selected and one more press moves it again (112 -> 120).
+        // After redraw with the new height, the exact same square stays selected and one more press moves it again (112 -> 120).
         let moved = for_at(&format!("    {terminal} at 112\n    input out.m at 200\n"));
+        let expected_after = wiring::square_at(&moved, middle(&moved, label), &|_| true).expect("square after");
         canvas.set_drawing(moved, false);
-        assert!(canvas.square_focus.is_some(), "{terminal} must stay selected after redraw");
+        assert_eq!(canvas.square_focus, Some(expected_after), "{terminal} must stay selected after redraw");
         frame_shown(&ctx, &mut canvas, 3.0, key(egui::Key::ArrowDown, false), &shown);
         let (_, _, next_move) = frame_shown(&ctx, &mut canvas, 4.2, vec![], &shown);
         assert_eq!(next_move, vec![Intent::MoveTerminal { terminal: terminal.to_owned(), y: 120 }], "{terminal}");
@@ -559,4 +561,233 @@ fn ctrl_and_up_or_down_slide_a_selected_square_on_a_structure() {
             && clause_intents.iter().all(|intent| !matches!(intent, Intent::MoveTerminal { .. })),
         "clause must explain why it does not slide: {clause_intents:?}"
     );
+}
+
+/// Two arms each holding `s = for v in xs`: both loops are named by their line (`@…`). Adding lines above so the
+/// first loop takes the second loop's old line number keeps both the selected square and an in-flight slide run on
+/// the second loop (`y:2/s`), never jumping to `y:1/s`.
+#[test]
+fn a_selected_square_and_run_stay_on_the_same_loop_when_lines_move() {
+    let program = |prefix: &str| {
+        format!(
+            "labcraft 1\n\nuse core\n\nfn main(c: bool, xs: [f64]) -> (y: [f64]) {{\n{prefix}    y = match c {{\n        true => {{\n            s = for v in xs {{\n                a = core.abs(v)\n                collect a\n            }}\n            yield s\n        }}\n        false => {{\n            s = for v in xs {{\n                a = core.neg(v)\n                collect a\n            }}\n            yield s\n        }}\n    }}\n}}\n"
+        )
+    };
+    let before = drawing(&program(""), &ViewState::default());
+    // 7 blank lines above the `match` move the first loop (`y:1/s`) onto the second loop's old line number.
+    let after = drawing(&program("\n\n\n\n\n\n\n"), &ViewState::default());
+    let collect_of = |drawn: &Drawing, key: &str| {
+        let placed = drawn.placed.iter().position(|node| node.key == key).unwrap_or_else(|| panic!("no {key}"));
+        let at = drawn
+            .ports
+            .iter()
+            .position(|port| port.placed == Some(placed) && port.part == "collect s")
+            .unwrap_or_else(|| panic!("no collect on {key}"));
+        let centre = fields::units(drawn.ports[at].square.expect("square")).center();
+        (placed, at, centre)
+    };
+    let (first_after, _, _) = collect_of(&after, "y:1/s");
+    let (second_before, second_port_before, second_pos) = collect_of(&before, "y:2/s");
+    let (second_after, second_port_after, _) = collect_of(&after, "y:2/s");
+    // Confirm the line-number collision exists in the test setup.
+    assert_eq!(before.placed[second_before].name, after.placed[first_after].name);
+    assert_ne!(before.placed[second_before].name, after.placed[second_after].name);
+
+    let shown = Shown::default();
+    let ctrl_down = vec![egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE },
+    }];
+
+    // 1. Selected square stays on `y:2/s` after the lines shift.
+    let (ctx, mut canvas) = canvas_of(&before);
+    click_with(&ctx, &mut canvas, second_pos, 1.0, egui::Modifiers::NONE, &shown);
+    assert_eq!(canvas.square_focus, Some(second_port_before));
+    canvas.set_drawing(after.clone(), false);
+    assert_eq!(canvas.square_focus, Some(second_port_after));
+
+    // 2. An in-flight Ctrl+Down run stays on `y:2/s` and writes `terminal.move` for `y:2/s`'s new line.
+    let (ctx, mut canvas) = canvas_of(&before);
+    click_with(&ctx, &mut canvas, second_pos, 1.0, egui::Modifiers::NONE, &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, ctrl_down, &shown);
+    canvas.set_drawing(after.clone(), false);
+    assert_eq!(canvas.square_focus, Some(second_port_after));
+    let (_, _, intents) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    let expected_terminal = format!("output {}.s", after.placed[second_after].name);
+    assert!(
+        matches!(intents.as_slice(), [Intent::MoveTerminal { terminal, .. }] if *terminal == expected_terminal),
+        "expected {expected_terminal}, got {intents:?}"
+    );
+}
+
+/// Selecting the left square of a carry (represented by its terminal inside, `frame == true, input == false`) stays on
+/// the left square across a redraw and never jumps to the right-edge output (`frame == false, input == false`).
+#[test]
+fn the_left_square_of_a_carry_stays_on_the_left_edge_across_a_redraw() {
+    let program = |extra: &str| {
+        format!(
+            "labcraft 1\n\nuse core\n\nfn main(xs: [f64]) -> (y: f64) {{\n{extra}    y = for v in xs, carry y = 0.0 {{\n        t = core.add(y, v)\n        next y = t\n    }}\n}}\n"
+        )
+    };
+    let before = drawing(&program(""), &ViewState::default());
+    let after = drawing(&program("    u = core.abs(1.0)\n"), &ViewState::default());
+    let left_carry = |drawn: &Drawing| {
+        drawn.ports.iter().position(|port| port.frame && !port.input && port.placed.is_some() && port.caption == "y").expect("left carry square")
+    };
+    let port_before = left_carry(&before);
+    let port_after = left_carry(&after);
+    let pos = fields::units(before.ports[port_before].square.expect("square")).center();
+
+    let (ctx, mut canvas) = canvas_of(&before);
+    click_with(&ctx, &mut canvas, pos, 1.0, egui::Modifiers::NONE, &Shown::default());
+    assert_eq!(canvas.square_focus, Some(port_before));
+    canvas.set_drawing(after.clone(), false);
+    assert_eq!(canvas.square_focus, Some(port_after));
+    let focused = &after.ports[canvas.square_focus.unwrap()];
+    assert!(focused.frame && !focused.input, "must stay on the left carry square, not the right output");
+}
+
+/// When `terminal.move` gives a previously unnamed structure a label after the first press, the square stays selected
+/// on that newly labelled structure (even when another unnamed structure shifts onto its old `~1` key) so a second
+/// press moves it again.
+#[test]
+fn an_unnamed_structure_keeps_its_selected_square_after_its_first_move() {
+    let program = |label: &str, layout: &str| {
+        format!(
+            "labcraft 1\n\nuse core\n\nfn main(xs: [f64], k: f64) -> () {{\n    {label}_ = for v in xs {{\n        a = core.mul(v, k)\n        collect a\n    }}\n    _ = for v in xs {{\n        b = core.mul(v, k)\n        collect b\n    }}\n}}\n{layout}"
+        )
+    };
+    let before = drawing(&program("", ""), &ViewState::default());
+    let first_loop = before.placed.iter().position(|node| node.key == "~1").expect("first unnamed loop");
+    let notch_before = before
+        .ports
+        .iter()
+        .position(|port| port.placed == Some(first_loop) && wiring::is_notch(&before, port) && port.caption == "k")
+        .expect("notch k on first loop");
+    let pos = fields::units(before.ports[notch_before].square.expect("square")).center();
+
+    let shown = Shown::default();
+    let ctrl_down = vec![egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE },
+    }];
+    let (ctx, mut canvas) = canvas_of(&before);
+    click_with(&ctx, &mut canvas, pos, 1.0, egui::Modifiers::NONE, &shown);
+    assert_eq!(canvas.square_focus, Some(notch_before));
+    frame_shown(&ctx, &mut canvas, 1.1, ctrl_down.clone(), &shown);
+    let (_, _, first_move) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    let first_y = match first_move.as_slice() {
+        [Intent::MoveTerminal { terminal, y }] if terminal == &format!("input {}.k", before.placed[first_loop].name) => *y,
+        other => panic!("expected first move on unnamed loop, got {other:?}"),
+    };
+
+    // Host applies `terminal.move`: gives the first loop `#scan:` and writes `input #scan.k at first_y`.
+    // The second unnamed loop shifts from `~2` to `~1`.
+    let after = drawing(&program("#scan: ", &format!("\nlayout {{\n    input #scan.k at {first_y}\n}}\n")), &ViewState::default());
+    let labelled = after.placed.iter().position(|node| node.key == "#scan").expect("labelled loop");
+    let notch_after = after
+        .ports
+        .iter()
+        .position(|port| port.placed == Some(labelled) && wiring::is_notch(&after, port) && port.caption == "k")
+        .expect("notch k on #scan");
+
+    canvas.set_drawing(after, false);
+    assert_eq!(canvas.square_focus, Some(notch_after), "must stay on #scan, not jump to the second unnamed loop");
+
+    // Second Ctrl+Down press moves `#scan.k` again.
+    frame_shown(&ctx, &mut canvas, 3.0, ctrl_down, &shown);
+    let (_, _, second_move) = frame_shown(&ctx, &mut canvas, 4.5, vec![], &shown);
+    assert_eq!(second_move, vec![Intent::MoveTerminal { terminal: "input #scan.k".to_owned(), y: first_y + 8 }]);
+}
+
+/// While a selected square slides via Ctrl+Up/Down, only the moving outline is drawn (not a second outline at the old
+/// height from `square_focus`).
+#[test]
+fn only_one_selection_outline_is_drawn_while_a_square_slides() {
+    let text = "labcraft 1\n\nuse core\n\nfn main(xs: [f64], k: f64) -> (out: [f64]) {\n    out = for v in xs {\n        w = core.mul(v, k)\n        collect w\n    }\n}\n\nlayout {\n    frame out size (240, 240)\n    input out.k at 96\n    output out.out at 96\n    node out at (120, 40)\n}\n";
+    let drawn = drawing(text, &ViewState::default());
+    let select_color = Theme::Light.color("select.stroke");
+    let outlines = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == select_color && rect.stroke.width > 0.0 && rect.fill == egui::Color32::TRANSPARENT =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let ctrl_down = vec![egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE },
+    }];
+    let shown = Shown::default();
+    for label in ["k", "out"] {
+        let (ctx, mut canvas) = canvas_of(&drawn);
+        click_with(&ctx, &mut canvas, middle(&drawn, label), 1.0, egui::Modifiers::NONE, &shown);
+        // Move pointer off the square so hover does not draw anything extra.
+        let (before_shapes, _, _) = frame_shown(&ctx, &mut canvas, 1.2, vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))], &shown);
+        let before_rects = outlines(&before_shapes);
+        assert_eq!(before_rects.len(), 1, "{label}: one outline before sliding");
+        let (during_shapes, _, _) = frame_shown(&ctx, &mut canvas, 1.3, ctrl_down.clone(), &shown);
+        let during_rects = outlines(&during_shapes);
+        assert_eq!(during_rects.len(), 1, "{label}: only one outline during slide, not two: {during_rects:?}");
+        assert!(during_rects[0].center().y > before_rects[0].center().y, "{label}: moving outline must be lower than before");
+    }
+}
+
+/// A new drawing arriving during a Ctrl+Down run re-seats the target onto the nearest free place within the new edge
+/// bounds when another square moved onto the target height or the structure shrank.
+#[test]
+fn a_new_drawing_during_a_run_keeps_the_square_free_and_within_its_edge() {
+    let for_at = |height: i64, extra_layout: &str| {
+        let text = format!(
+            "labcraft 1\n\nuse core\n\nfn main(xs: [f64], k: f64, m: f64) -> (out: [f64]) {{\n    out = for v in xs {{\n        a = core.mul(v, k)\n        b = core.add(a, m)\n        collect b\n    }}\n}}\n\nlayout {{\n    frame out size (240, {height})\n    node out at (120, 40)\n{extra_layout}}}\n"
+        );
+        drawing(&text, &ViewState::default())
+    };
+    let shown = Shown::default();
+    let ctrl_down = |shift: bool| {
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { command: true, ctrl: true, shift, ..egui::Modifiers::NONE },
+        }]
+    };
+
+    // 1. Neighbour `m` moves onto `k`'s target height (112) during the run: `k` moves to the nearest free place, not 112.
+    let before = for_at(240, "    input out.k at 96\n    input out.m at 200\n");
+    let (ctx, mut canvas) = canvas_of(&before);
+    click_with(&ctx, &mut canvas, middle(&before, "k"), 1.0, egui::Modifiers::NONE, &shown);
+    frame_shown(&ctx, &mut canvas, 1.1, ctrl_down(false), &shown); // 104
+    frame_shown(&ctx, &mut canvas, 1.2, ctrl_down(false), &shown); // 112
+    let occupied = for_at(240, "    input out.k at 96\n    input out.m at 112\n");
+    canvas.set_drawing(occupied, false);
+    let (_, _, intents) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    // 112 is occupied by `m`, so nearest free place is 88 (24 above 112), not 112.
+    assert_eq!(intents, vec![Intent::MoveTerminal { terminal: "input out.k".to_owned(), y: 88 }]);
+
+    // 2. Structure shrinks so the target height (224) is past the new bottom edge (184): re-seated inside the new bounds.
+    let tall = for_at(320, "    input out.k at 160\n    input out.m at 48\n");
+    let (ctx, mut canvas) = canvas_of(&tall);
+    click_with(&ctx, &mut canvas, middle(&tall, "k"), 1.0, egui::Modifiers::NONE, &shown);
+    frame_shown(&ctx, &mut canvas, 1.2, ctrl_down(true), &shown); // 160 + 64 = 224
+    let short = for_at(200, "    input out.k at 160\n    input out.m at 48\n");
+    canvas.set_drawing(short, false);
+    let (_, _, intents) = frame_shown(&ctx, &mut canvas, 2.5, vec![], &shown);
+    assert_eq!(intents, vec![Intent::MoveTerminal { terminal: "input out.k".to_owned(), y: 184 }]);
 }

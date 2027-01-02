@@ -5,7 +5,7 @@
 //! draw them ([`labcraft_diagram::preview_slide`]).
 //!
 //! The square of an outer value on the left edge of a structure (`input total.k`) and that of an output on its right edge (`output total.low`)
-//! slide in the same way by a drag, under the header and the tabs and above the bottom.
+//! slide in the same way, by a drag or by Ctrl and an arrow when selected, under the header and the tabs and above the bottom.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -139,28 +139,23 @@ impl Sliding {
         Ok(Sliding { port, terminal, square, state, x, origin, from, start, others, range, drawn: start, y: start })
     }
 
-    /// The same move over a new drawing, its terminal found again by its name: where it started and where it goes stay,
-    /// the other terminals are those of the new drawing. None when the terminal is gone.
-    pub fn again(self, drawing: &Drawing) -> Option<Sliding> {
+    /// The same move over a new drawing, its terminal found again: where it started and where it goes stay (within the
+    /// new bounds and free of the new neighbours), the other terminals are those of the new drawing. None when the
+    /// terminal is gone.
+    pub fn again(self, old: &Drawing, drawing: &Drawing) -> Option<Sliding> {
         let mut fresh = if self.range.is_some() {
-            // Those of its structure and of its value first: what names a square reads every port.
-            let (_, named_as) = self.terminal.split_once(' ')?;
-            let (structure, value) = named_as.rsplit_once('.')?;
-            let of_it = |port: &Port| {
-                let node = port.placed.filter(|_| !port.frame).and_then(|placed| drawing.placed.get(placed));
-                let is_its = node.is_some_and(|node| [&node.label, &node.name].into_iter().any(|name| name == structure));
-                is_its && if port.input { value_that_enters(port) } else { &port.value } == value
-            };
-            let named = |port: usize| square_named(drawing, port).is_ok_and(|terminal| terminal == self.terminal);
-            let mut squares = drawing.ports.iter().enumerate().filter(|(_, port)| of_it(port));
-            let port = squares.find_map(|(at, _)| named(at).then_some(at))?;
+            let port = square_again(old, drawing, self.port, false)?;
             Sliding::square(drawing, port, self.state, self.from).ok()?
         } else {
             let port = drawing.ports.iter().position(|port| frame_terminal(port).as_deref() == Some(self.terminal.as_str()))?;
             Sliding::new(drawing, port, self.state, self.from)?
         };
         (fresh.start, fresh.state) = (self.start, self.state);
-        fresh.go_to(drawing, self.y);
+        let y = match fresh.range {
+            Some(range) => nearest_free_within(self.y, range, &fresh.others),
+            None => self.y,
+        };
+        fresh.go_to(drawing, y);
         Some(fresh)
     }
 
@@ -303,6 +298,55 @@ pub(crate) fn square_named(drawing: &Drawing, port: usize) -> Result<String, Sai
         Some(output) => Ok(format!("output {structure}.{}", output.value)),
         None => Ok(format!("input {structure}.{}", value_that_enters(found))),
     }
+}
+
+/// The square that `at` stood for in `old`, found again in `new` by its structure's key (or its new label when
+/// `terminal.move` just gave an unnamed structure one) and its side and value, never by a `@line` name.
+pub(crate) fn square_again(old: &Drawing, new: &Drawing, at: usize, asked: bool) -> Option<usize> {
+    let old_port = old.ports.get(at)?;
+    let old_placed = old_port.placed.and_then(|placed| old.placed.get(placed))?;
+    fn parent(key: &str) -> &str {
+        key.rsplit_once('/').map_or("", |(prefix, _)| prefix)
+    }
+    let newly_labelled = || {
+        (old_placed.label.is_empty() && old_placed.line > 0)
+            .then(|| {
+                let prefix = parent(&old_placed.key);
+                new.placed.iter().position(|placed| {
+                    !placed.label.is_empty()
+                        && placed.line == old_placed.line
+                        && placed.what == old_placed.what
+                        && parent(&placed.key) == prefix
+                        && old.placed.iter().all(|was| was.key != placed.key)
+                })
+            })
+            .flatten()
+    };
+    let by_key = || new.placed.iter().position(|placed| placed.key == old_placed.key);
+    let new_placed = if asked { newly_labelled().or_else(by_key) } else { by_key().or_else(newly_labelled) }?;
+    let same_side =
+        |port: &Port| port.placed == Some(new_placed) && port.input == old_port.input && port.frame == old_port.frame && port.square.is_some();
+    new.ports.iter().position(|port| {
+        if !same_side(port) {
+            return false;
+        }
+        if !old_port.part.is_empty() {
+            return port.part == old_port.part;
+        }
+        if !port.part.is_empty() {
+            return false;
+        }
+        if wiring::is_notch(old, old_port) {
+            return wiring::is_notch(new, port) && port.caption == old_port.caption;
+        }
+        if !old_port.value.is_empty() {
+            return port.value == old_port.value;
+        }
+        if !old_port.name.is_empty() && !old_port.name.starts_with('@') && port.name == old_port.name {
+            return true;
+        }
+        !old_port.caption.is_empty() && port.caption == old_port.caption
+    })
 }
 
 /// The value that enters by the notch `port`, by the name of its entry: `s` for a notch that shows the field `s.low`.

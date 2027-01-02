@@ -1203,8 +1203,9 @@ impl Canvas {
         self.resizing = None;
         self.growing = None;
         self.lifting = None;
-        self.sliding = match self.sliding.take() {
-            Some(sliding) if sliding.state != edge::State::Asked => sliding.again(&drawing),
+        let asked_slide = self.sliding.as_ref().filter(|sliding| sliding.state == edge::State::Asked).map(|sliding| sliding.port);
+        self.sliding = match (self.sliding.take(), &self.drawing) {
+            (Some(sliding), Some(old)) if sliding.state != edge::State::Asked => sliding.again(old, &drawing),
             _ => None,
         };
         // A route asked for is in the new drawing. A segment being moved goes on over the new drawing when its wire is
@@ -1256,26 +1257,11 @@ impl Canvas {
         self.open_focus = self.open_focus.take().and_then(|found| open::again(&drawing, &found));
         // As a terminal clicked, which is of no node selected.
         self.notch_focus = None;
-        // A selected square stays selected across a redraw, found again by its terminal name or node/port.
+        // A selected square stays selected across a redraw, found again by its structure's key and side.
         self.square_focus = self.square_focus.and_then(|at| {
-            let old_drawing = self.drawing.as_ref()?;
-            let old = old_drawing.ports.get(at)?;
-            if let Ok(terminal) = edge::square_named(old_drawing, at)
-                && let Some(found) = drawing.ports.iter().enumerate().find_map(|(i, port)| {
-                    (port.input == old.input && edge::square_named(&drawing, i).is_ok_and(|name| name == terminal)).then_some(i)
-                })
-            {
-                return Some(found);
-            }
-            let key = old.placed.and_then(|placed| old_drawing.placed.get(placed)).map(|placed| placed.key.as_str());
-            let same_node = |port: &&labcraft_diagram::Port| {
-                port.input == old.input && port.placed.and_then(|placed| drawing.placed.get(placed)).map(|placed| placed.key.as_str()) == key
-            };
-            drawing
-                .ports
-                .iter()
-                .position(|port| same_node(&port) && wiring::named_as(old, port))
-                .or_else(|| drawing.ports.iter().position(|port| same_node(&port) && port.caption == old.caption))
+            let old = self.drawing.as_ref()?;
+            let asked = asked_slide.is_some_and(|port| wiring::at_one_point(old, at, port));
+            edge::square_again(old, &drawing, at, asked)
         });
         self.focus_after = None;
         // The terminal of the focus, found again by its name and its node.
@@ -4654,7 +4640,12 @@ impl Canvas {
         if let Some(focus) = focus.filter(|_| self.wiring.is_none()) {
             painter.circle_stroke(screen(wiring::centre(focus)), 6.0 * zoom, ring);
         }
-        if let Some((area, radius)) = self.square_focus.and_then(|square| lit::around_a_square(drawing, square)) {
+        let slides = self.sliding.as_ref().and_then(edge::Sliding::square_port);
+        if let Some((area, radius)) = self
+            .square_focus
+            .filter(|&square| !slides.is_some_and(|port| wiring::at_one_point(drawing, square, port)))
+            .and_then(|square| lit::around_a_square(drawing, square))
+        {
             painter.rect_stroke(Rect::from_min_max(screen(area.min), screen(area.max)), radius * zoom, ring, egui::StrokeKind::Middle);
         }
         if let Some(rerouting) = &self.rerouting {
